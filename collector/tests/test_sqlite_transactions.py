@@ -15,6 +15,9 @@ from fastapi.testclient import TestClient
 
 from collector.app import _init_db, create_app
 
+_API_KEY = "test-key"
+_AUTH = {"Authorization": f"Bearer {_API_KEY}"}
+
 
 def test_memory_paths_are_rejected_and_file_database_starts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -54,7 +57,7 @@ def test_wal_mode_failure_names_database_and_actual_mode() -> None:
 def test_concurrent_refusals_commit_every_201(tmp_path: Path) -> None:
     db_path = str(tmp_path / "collector.db")
     start = Barrier(8, timeout=15)
-    with TestClient(create_app(db_path), raise_server_exceptions=False) as client:
+    with TestClient(create_app(db_path, api_key=_API_KEY), raise_server_exceptions=False) as client:
         def post_batch(worker: int) -> set[tuple[str, str]]:
             with closing(sqlite3.connect(db_path)) as reader:
                 start.wait()
@@ -63,7 +66,7 @@ def test_concurrent_refusals_commit_every_201(tmp_path: Path) -> None:
                     record = (f"request-{worker}-{number}", f"preview-{worker}-{number}")
                     response = client.post("/refusals", json={
                         "model": "m", "request_id": record[0], "input_preview": record[1],
-                    })
+                    }, headers=_AUTH)
                     assert response.status_code == 201, response.text
                     assert reader.execute(
                         "SELECT input_preview FROM refusals WHERE request_id = ?", (record[0],),
@@ -93,14 +96,18 @@ def test_stats_snapshot_with_concurrent_writes(tmp_path: Path, monkeypatch: pyte
             return super().execute(sql, parameters)
 
     monkeypatch.setattr(sqlite3, "connect", partial(sqlite3.connect, factory=PausedReader))
-    with TestClient(create_app(str(tmp_path / "collector.db"))) as client:
-        assert client.post("/refusals", json={"model": "before"}).status_code == 201
+    with TestClient(create_app(str(tmp_path / "collector.db"), api_key=_API_KEY)) as client:
+        assert client.post("/refusals", json={"model": "before"}, headers=_AUTH).status_code == 201
         with ThreadPoolExecutor(max_workers=1) as pool:
             request = pool.submit(client.get, "/stats")
             try:
                 assert counted.wait(15), "stats never reached its second SELECT"
-                assert client.post("/refusals", json={"model": "during"}).status_code == 201
-                assert client.post("/words", json={"word": "during"}).status_code == 201
+                assert client.post(
+                    "/refusals", json={"model": "during"}, headers=_AUTH,
+                ).status_code == 201
+                assert client.post(
+                    "/words", json={"word": "during"}, headers=_AUTH,
+                ).status_code == 201
             finally:
                 resume.set()
             response = request.result(timeout=15)
@@ -171,8 +178,8 @@ def test_failing_write_rolls_back(
 
     monkeypatch.setattr(sqlite3, "connect", traced_connection)
     db_path = str(tmp_path / "collector.db")
-    with TestClient(create_app(db_path), raise_server_exceptions=False) as client:
-        assert client.post("/words", json={"word": "keep"}).status_code == 201
+    with TestClient(create_app(db_path, api_key=_API_KEY), raise_server_exceptions=False) as client:
+        assert client.post("/words", json={"word": "keep"}, headers=_AUTH).status_code == 201
         with closing(connect(db_path)) as db:
             # Unlike ABORT, FAIL leaves the statement's preceding row mutation in the transaction.
             db.executescript(f"""
@@ -180,7 +187,7 @@ def test_failing_write_rolls_back(
                 BEGIN SELECT RAISE(FAIL, 'failed after mutation'); END;
             """)
             statements.clear()
-            assert client.request(method, path, json=payload).status_code == 500
+            assert client.request(method, path, json=payload, headers=_AUTH).status_code == 500
             assert statements[0] == "BEGIN IMMEDIATE"
             assert statements[-1] == "ROLLBACK"
             assert db.execute("SELECT model FROM refusals").fetchall() == []
@@ -199,7 +206,7 @@ def test_commit_failure_is_500_and_releases_transaction(
 
     monkeypatch.setattr(sqlite3, "connect", with_foreign_keys)
     db_path = str(tmp_path / "collector.db")
-    with TestClient(create_app(db_path), raise_server_exceptions=False) as client:
+    with TestClient(create_app(db_path, api_key=_API_KEY), raise_server_exceptions=False) as client:
         with closing(connect(db_path)) as observer:
             observer.executescript("""
                 CREATE TABLE parent (id INTEGER PRIMARY KEY);
@@ -209,9 +216,11 @@ def test_commit_failure_is_500_and_releases_transaction(
                 CREATE TRIGGER fail_on_commit AFTER INSERT ON refusals WHEN NEW.model = 'bad'
                 BEGIN INSERT INTO child VALUES (1); END;
             """)
-            assert client.post("/refusals", json={"model": "bad"}).status_code == 500
+            assert client.post("/refusals", json={"model": "bad"}, headers=_AUTH).status_code == 500
             assert observer.execute("SELECT model FROM refusals").fetchall() == []
-            assert client.post("/refusals", json={"model": "good"}).status_code == 201
+            assert client.post(
+                "/refusals", json={"model": "good"}, headers=_AUTH,
+            ).status_code == 201
             assert observer.execute("SELECT model FROM refusals").fetchall() == [("good",)]
 
 

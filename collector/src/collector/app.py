@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 from contextlib import contextmanager
 from typing import Any, Generator
@@ -10,13 +11,25 @@ from urllib.parse import parse_qs, urlsplit
 import zlx_ops_sdk
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
+
+logger = logging.getLogger(__name__)
 
 
 class WordIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     word: str
+
+    @field_validator("word")
+    @classmethod
+    def word_must_survive_splitlines(cls, word: str) -> str:
+        lines = word.splitlines()
+        if word.strip() != word or len(lines) != 1 or lines[0] != word:
+            raise ValueError(
+                "word must be a single non-empty line without leading/trailing whitespace"
+            )
+        return word
 
 
 class RefusalIn(BaseModel):
@@ -38,9 +51,13 @@ class RefusalIn(BaseModel):
     evidence: dict[str, Any] | None = None
 
 
+def _serialize_words(words: list[str]) -> str:
+    """Canonical word-list text shared by /words.txt and hash (no trailing newline)."""
+    return "\n".join(sorted(words))
+
+
 def _compute_hash(words: list[str]) -> str:
-    joined = "\n".join(sorted(words))
-    return hashlib.sha256(joined.encode()).hexdigest()[:16]
+    return hashlib.sha256(_serialize_words(words).encode()).hexdigest()[:16]
 
 
 def _init_db(conn: sqlite3.Connection, db_path: str) -> None:
@@ -101,6 +118,10 @@ def create_app(db_path: str = "collector.db", api_key: str = "") -> FastAPI:
         )
 
     app = FastAPI(title="llm-compat-collector")
+    if not api_key:
+        logger.warning(
+            "COLLECTOR_API_KEY is not configured; all write routes will be rejected"
+        )
 
     @contextmanager
     def get_db() -> Generator[sqlite3.Connection, None, None]:
@@ -116,7 +137,10 @@ def create_app(db_path: str = "collector.db", api_key: str = "") -> FastAPI:
 
     def _require_auth(request: Request) -> None:
         if not api_key:
-            return
+            raise HTTPException(
+                status_code=503,
+                detail="COLLECTOR_API_KEY is not configured; write routes are disabled",
+            )
         auth = request.headers.get("Authorization", "")
         if auth != f"Bearer {api_key}":
             raise HTTPException(status_code=401, detail="Invalid or missing API key")
@@ -160,8 +184,8 @@ def create_app(db_path: str = "collector.db", api_key: str = "") -> FastAPI:
     def list_words_txt() -> PlainTextResponse:
         with get_db() as db:
             rows = db.execute("SELECT word FROM words ORDER BY word").fetchall()
-            text = "\n".join(r["word"] for r in rows) + "\n" if rows else ""
-            return PlainTextResponse(text)
+            text = _serialize_words([r["word"] for r in rows])
+            return PlainTextResponse(f"{text}\n" if text else "")
 
     @app.post("/words", status_code=201, dependencies=[Depends(_require_auth)])
     def add_word(body: WordIn) -> dict[str, str]:

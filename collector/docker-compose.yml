@@ -1,6 +1,9 @@
 services:
   llm-compat-collector:
     build: .
+    env_file:
+      - path: .env
+        required: false
     ports:
       - "127.0.0.1:8234:8000"
     volumes:

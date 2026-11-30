@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+import logging
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from llm_compat._keyword_cache import _parse_plain_text
 
 from collector.app import create_app
 
@@ -35,13 +38,42 @@ class TestAuth:
 
     def test_read_without_key_allowed(self, client: TestClient):
         assert client.get("/words").status_code == 200
+        assert client.get("/words.txt").status_code == 200
         assert client.get("/words/hash").status_code == 200
         assert client.get("/stats").status_code == 200
 
-    def test_no_api_key_configured_allows_all(self, tmp_path: Path):
-        client = TestClient(create_app(str(tmp_path / "collector.db")))
-        resp = client.post("/words", json={"word": "open"})
-        assert resp.status_code == 201
+    @pytest.mark.parametrize("method, path, payload", [
+        ("POST", "/refusals", {"model": "x"}),
+        ("POST", "/words", {"word": "open"}),
+        ("DELETE", "/words/open", None),
+    ])
+    def test_empty_api_key_rejects_each_write_route(
+        self, tmp_path: Path, method: str, path: str, payload: dict[str, str] | None,
+    ):
+        client = TestClient(create_app(str(tmp_path / "collector.db"), api_key=""))
+        resp = client.request(method, path, json=payload)
+        assert resp.status_code == 503
+        assert "COLLECTOR_API_KEY" in resp.json()["detail"]
+        resp_with_bearer = client.request(
+            method, path, json=payload, headers={"Authorization": "Bearer anything"},
+        )
+        assert resp_with_bearer.status_code == 503
+
+    @pytest.mark.parametrize("path", ["/words", "/words.txt", "/words/hash", "/stats"])
+    def test_empty_api_key_allows_each_read_route(self, tmp_path: Path, path: str):
+        client = TestClient(create_app(str(tmp_path / "collector.db"), api_key=""))
+        assert client.get(path).status_code == 200
+
+    def test_empty_api_key_warns_on_startup(self, tmp_path: Path, caplog: pytest.LogCaptureFixture):
+        with caplog.at_level(logging.WARNING, logger="collector.app"):
+            create_app(str(tmp_path / "collector.db"), api_key="")
+        messages = [record.getMessage() for record in caplog.records]
+        assert any(
+            record.levelno == logging.WARNING
+            and "COLLECTOR_API_KEY" in record.getMessage()
+            and "write routes will be rejected" in record.getMessage()
+            for record in caplog.records
+        ), messages
 
 
 class TestWords:
@@ -191,3 +223,39 @@ class TestWordsDelete:
     def test_delete_nonexistent_word_returns_404(self, client: TestClient):
         resp = client.delete("/words/不存在的词", headers=auth_headers())
         assert resp.status_code == 404
+
+
+class TestWordValidation:
+    @pytest.mark.parametrize("word", [
+        "",
+        " leading",
+        "trailing ",
+        "has\nnewline",
+        "has\r\ncrlf",
+        "has\u2028ls",
+        "has\x85nel",
+    ])
+    def test_illegal_word_returns_422(self, client: TestClient, word: str):
+        resp = client.post("/words", json={"word": word}, headers=auth_headers())
+        assert resp.status_code == 422
+        assert client.get("/words").json()["words"] == []
+
+    def test_legal_words_txt_hash_round_trip(self, client: TestClient):
+        words = ["gamma", "alpha", "beta"]
+        for word in words:
+            resp = client.post("/words", json={"word": word}, headers=auth_headers())
+            assert resp.status_code == 201
+
+        txt = client.get("/words.txt")
+        assert txt.status_code == 200
+        raw = txt.content
+        text = raw.decode("utf-8")
+        assert text.splitlines() == sorted(words)
+        assert _parse_plain_text(text) == sorted(words)
+
+        canonical = "\n".join(sorted(words))
+        assert raw == f"{canonical}\n".encode()
+        expected_hash = hashlib.sha256(canonical.encode()).hexdigest()[:16]
+        json_hash = client.get("/words").json()["hash"]
+        endpoint_hash = client.get("/words/hash").json()["hash"]
+        assert json_hash == endpoint_hash == expected_hash
