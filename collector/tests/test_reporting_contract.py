@@ -13,6 +13,9 @@ from llm_compat.refusal import RefusalEvidence
 
 from collector.app import create_app
 
+_API_KEY = "contract-key"
+_AUTH = {"Authorization": f"Bearer {_API_KEY}"}
+
 
 def test_client_refusal_bytes_round_trip(tmp_path: Path) -> None:
     evidence = RefusalEvidence(
@@ -44,9 +47,10 @@ def test_client_refusal_bytes_round_trip(tmp_path: Path) -> None:
     assert payload["fallback_chain"] == []
 
     db_path = str(tmp_path / "collector.db")
-    with TestClient(create_app(db_path)) as client:
+    with TestClient(create_app(db_path, api_key=_API_KEY)) as client:
         response = client.post(request.url.path, content=request.content, headers={
             "Content-Type": request.headers["content-type"],
+            **_AUTH,
         })
         assert response.status_code == 201, response.text
         with closing(sqlite3.connect(db_path)) as db:
@@ -61,15 +65,19 @@ def test_client_refusal_bytes_round_trip(tmp_path: Path) -> None:
         stats = client.get("/stats")
         assert stats.status_code == 200
         assert stats.json()["recent_refusals"][0]["evidence"] == payload["evidence"]
-        rejected = client.post("/refusals", json={**payload, "unknown_field": "not stored"})
+        rejected = client.post(
+            "/refusals", json={**payload, "unknown_field": "not stored"}, headers=_AUTH,
+        )
         assert rejected.status_code == 422
         assert rejected.json()["detail"][0]["type"] == "extra_forbidden"
         assert client.get("/stats").json()["total_refusals"] == 1
 
 
 def test_words_reject_unknown_field(tmp_path: Path) -> None:
-    with TestClient(create_app(str(tmp_path / "collector.db"))) as client:
-        response = client.post("/words", json={"word": "example", "unknown_field": 1})
+    with TestClient(create_app(str(tmp_path / "collector.db"), api_key=_API_KEY)) as client:
+        response = client.post(
+            "/words", json={"word": "example", "unknown_field": 1}, headers=_AUTH,
+        )
         assert response.status_code == 422
         assert response.json()["detail"][0]["type"] == "extra_forbidden"
         assert client.get("/words").json()["words"] == []

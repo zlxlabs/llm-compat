@@ -660,6 +660,8 @@ echo "COLLECTOR_API_KEY=your-secret" > .env
 docker compose up -d
 ```
 
+`docker-compose.yml` 通过 `env_file: .env` 把 `COLLECTOR_API_KEY` 传入容器。未配置该变量时服务仍会启动（读路由照常下发词表），但三个写路由（`POST /refusals`、`POST /words`、`DELETE /words/{word}`）一律返回 503，响应体说明服务端没有配置 `COLLECTOR_API_KEY`。
+
 ### 接入
 
 在 `LLMClient` 中添加三个参数：
@@ -692,9 +694,11 @@ Collector 上报失败（含非 2xx）时记录 WARNING 并丢弃该条上报，
 curl -s http://localhost:8234/stats | jq          # 查看拒绝统计
 curl -s http://localhost:8234/words | jq          # 查看当前词表
 curl -X POST http://localhost:8234/words \
+  -H 'Authorization: Bearer your-secret' \
   -H 'Content-Type: application/json' \
   -d '{"word": "敏感词"}'                          # 加词
-curl -X DELETE http://localhost:8234/words/误报词   # 删词
+curl -X DELETE http://localhost:8234/words/误报词 \
+  -H 'Authorization: Bearer your-secret'          # 删词
 ```
 
 ### Collector API
