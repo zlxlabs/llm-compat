@@ -5,6 +5,7 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from typing import Any, Generator
+from urllib.parse import parse_qs, urlsplit
 
 import zlx_ops_sdk
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -42,9 +43,13 @@ def _compute_hash(words: list[str]) -> str:
     return hashlib.sha256(joined.encode()).hexdigest()[:16]
 
 
-def _init_db(conn: sqlite3.Connection) -> None:
-    if conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
-        raise RuntimeError("Collector database requires WAL mode")
+def _init_db(conn: sqlite3.Connection, db_path: str) -> None:
+    journal_mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+    if journal_mode != "wal":
+        raise RuntimeError(
+            f"Cannot enable WAL for collector database {db_path!r}: "
+            f"SQLite returned journal_mode={journal_mode!r}"
+        )
     with conn:
         conn.executescript("""
             BEGIN IMMEDIATE;
@@ -80,6 +85,21 @@ def _init_db(conn: sqlite3.Connection) -> None:
 
 
 def create_app(db_path: str = "collector.db", api_key: str = "") -> FastAPI:
+    """Create the collector app with a file-backed SQLite database.
+
+    Each request opens its own connection, so in-memory databases are not
+    shared across requests and are unsupported.
+    """
+    uri = urlsplit(db_path)
+    if db_path == ":memory:" or (
+        uri.scheme == "file"
+        and (uri.path == ":memory:" or parse_qs(uri.query).get("mode") == ["memory"])
+    ):
+        raise ValueError(
+            "collector uses a separate SQLite connection for each request and requires a "
+            "file-backed SQLite database; use COLLECTOR_DB_PATH=/data/collector.db"
+        )
+
     app = FastAPI(title="llm-compat-collector")
 
     @contextmanager
@@ -92,7 +112,7 @@ def create_app(db_path: str = "collector.db", api_key: str = "") -> FastAPI:
             conn.close()
 
     with get_db() as conn:
-        _init_db(conn)
+        _init_db(conn, db_path)
 
     def _require_auth(request: Request) -> None:
         if not api_key:

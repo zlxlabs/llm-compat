@@ -15,6 +15,29 @@ from fastapi.testclient import TestClient
 from collector.app import create_app
 
 
+def test_memory_paths_are_rejected_and_file_database_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connect = sqlite3.connect
+    connect_calls = 0
+
+    def traced_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        nonlocal connect_calls
+        connect_calls += 1
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
+    for db_path in (":memory:", "file::memory:", "file:memdb1?mode=memory&cache=shared"):
+        with pytest.raises(ValueError, match="file-backed"):
+            create_app(db_path)
+        assert connect_calls == 0
+
+    db_path = str(tmp_path / "collector.db")
+    with TestClient(create_app(db_path)) as client:
+        assert client.get("/words").status_code == 200
+    assert connect_calls > 0
+
+
 def test_concurrent_refusals_commit_every_201(tmp_path: Path) -> None:
     db_path = str(tmp_path / "collector.db")
     start = Barrier(8, timeout=15)
