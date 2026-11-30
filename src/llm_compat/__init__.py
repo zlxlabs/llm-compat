@@ -6,10 +6,11 @@ from llm_compat._compat import (
 )
 from llm_compat._trace import CallTrace, ModelAttempt, RouteDecision
 from llm_compat._types import ChatResult, LLMStats, TokenUsage
-from llm_compat.client import LLMClient
+from llm_compat.client import ChatStream, LLMClient
 from llm_compat.errors import (
     ContentPolicyError,
     FatalError,
+    IncompleteStreamError,
     JSONParseError,
     LLMCallError,
     LLMError,
@@ -41,6 +42,7 @@ from llm_compat.sync import SyncLLMClient
 
 __all__ = [
     "LLMClient",
+    "ChatStream",
     "SyncLLMClient",
     "ChatResult",
     "TokenUsage",
@@ -51,6 +53,7 @@ __all__ = [
     "FatalError",
     "TimeoutError",
     "TruncationError",
+    "IncompleteStreamError",
     "JSONParseError",
     "SkipRequestError",
     "ContentPolicyError",

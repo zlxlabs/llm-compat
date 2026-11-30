@@ -386,7 +386,7 @@ class TestChatStreamAccounting:
 
     async def test_stream_success_does_not_record(self, httpx_mock: HTTPXMock) -> None:
         sse = (
-            b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+            b'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n'
             b"data: [DONE]\n\n"
         )
         httpx_mock.add_response(

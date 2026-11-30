@@ -61,6 +61,10 @@ class TruncationError(RetryableError):
     default_error_kind = "json_parse"
 
 
+class IncompleteStreamError(RetryableError):
+    """Raised when a stream ends before reporting a finish reason."""
+
+
 class ContentPolicyError(LLMCallError):
     def __init__(
         self,

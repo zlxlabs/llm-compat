@@ -406,8 +406,8 @@ class TestChatJson:
 class TestChatStream:
     async def test_stream_yields_chunks(self, httpx_mock: HTTPXMock) -> None:
         sse_data = (
-            b'data: {"choices":[{"delta":{"content":"hel"}}]}\n\n'
-            b'data: {"choices":[{"delta":{"content":"lo"}}]}\n\n'
+            b'data: {"choices":[{"delta":{"content":"hel"},"finish_reason":null}]}\n\n'
+            b'data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}]}\n\n'
             b"data: [DONE]\n\n"
         )
         httpx_mock.add_response(
@@ -425,7 +425,7 @@ class TestChatStream:
     async def test_stream_named_argument_wins_over_direct_extra_stream(
         self, httpx_mock: HTTPXMock, caplog: pytest.LogCaptureFixture
     ) -> None:
-        sse_data = b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+        sse_data = b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
         httpx_mock.add_response(
             stream=httpx.ByteStream(sse_data),
             headers={"content-type": "text/event-stream"},
@@ -454,7 +454,7 @@ class TestChatStream:
 
     async def test_stream_deepseek_disabled_wire_shape(self, httpx_mock: HTTPXMock) -> None:
         sse_data = (
-            b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+            b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
             b"data: [DONE]\n\n"
         )
         httpx_mock.add_response(
