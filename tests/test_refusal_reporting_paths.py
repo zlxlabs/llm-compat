@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -59,11 +58,11 @@ class RecordingCollectorHttp:
         self.posts: list[dict[str, Any]] = []
         self.order: list[str] = []
 
-    async def post(self, url: str, json: dict[str, Any] | None = None) -> SimpleNamespace:
+    async def post(self, url: str, json: dict[str, Any] | None = None) -> httpx.Response:
         self.order.append("collector")
         assert json is not None
         self.posts.append({"url": url, "json": json})
-        return SimpleNamespace(status_code=200)
+        return httpx.Response(201, request=httpx.Request("POST", url))
 
 
 def _attach_recording_collector(client: LLMClient) -> RecordingCollectorHttp:

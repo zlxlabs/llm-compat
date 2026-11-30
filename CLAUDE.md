@@ -26,6 +26,8 @@ Always respond in 中文
 
 ## 风险等级
 
+risk-tier: personal
+
 **personal**（与 `.github/workflows/gate.yml` 的 `tier: personal` 保持一致，改一处必须改另一处）。
 
 - P1 红线：数据丢失、**静默出错（结果错但不报错）**、崩溃。本库最典型的 P1 形态是静默出错——
