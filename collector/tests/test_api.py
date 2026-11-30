@@ -77,7 +77,7 @@ class TestWordsTxt:
         resp = client.get("/words.txt")
         assert resp.status_code == 200
         assert "text/plain" in resp.headers["content-type"]
-        lines = [l for l in resp.text.strip().split("\n") if l]
+        lines = [line for line in resp.text.strip().split("\n") if line]
         assert "词1" in lines
         assert "词2" in lines
 
