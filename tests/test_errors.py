@@ -115,14 +115,20 @@ class TestClassifyError:
     def test_classify_httpx_errors(self, exc, expected):
         assert classify_error(exc) == expected
 
-    @pytest.mark.parametrize("code", [500, 502, 503, 504])
-    def test_5xx_is_retryable(self, code):
+    @pytest.mark.parametrize("code", range(100, 600))
+    @pytest.mark.parametrize("policy_body", [False, True])
+    def test_http_status_classification_is_unchanged(self, code: int, policy_body: bool) -> None:
         exc = httpx.HTTPStatusError(
             str(code),
             request=httpx.Request("POST", "http://x"),
-            response=httpx.Response(code),
+            response=httpx.Response(code, text="blocked" if policy_body else "ordinary error"),
         )
-        assert classify_error(exc) == RetryableError
+        expected: type[LLMError] = RetryableError
+        if policy_body and code in {400, 403, 451, 500}:
+            expected = ContentPolicyError
+        elif code in {400, 401, 403, 404}:
+            expected = FatalError
+        assert classify_error(exc) is expected
 
     def test_truncation_detected(self):
         err = Exception("unterminated string started at")

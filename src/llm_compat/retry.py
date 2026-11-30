@@ -36,9 +36,35 @@ def _get_retry_after(exc: Exception) -> float | None:
     return None
 
 
-def _compute_backoff(attempt: int, base_delay: float, max_delay: float) -> float:
-    delay = min(base_delay * (2**attempt), max_delay)
-    return float(delay * (0.5 + random.random()))
+def _check_retry_deadline(exc: Exception, elapsed: float, total_timeout: float) -> None:
+    if elapsed >= total_timeout:
+        raise RetryableError(f"Total timeout ({total_timeout}s) exceeded: {exc}") from exc
+
+
+def _retry_delay(
+    exc: Exception,
+    attempt: int,
+    *,
+    max_retries: int,
+    base_delay: float,
+    max_delay: float,
+    jitter: float,
+    elapsed: float,
+    total_timeout: float,
+) -> float:
+    """Return the full wait before a retry, or raise the terminal error."""
+    error_cls = classify_error(exc)
+    if error_cls is FatalError or issubclass(error_cls, _NO_RETRY_TYPES):
+        raise error_cls(str(exc)) from exc
+    if attempt >= max_retries:
+        raise RetryableError(f"Max retries ({max_retries}) exceeded: {exc}") from exc
+
+    _check_retry_deadline(exc, elapsed, total_timeout)
+    delay = _get_retry_after(exc)
+    if delay is None:
+        delay = min(base_delay * (2**attempt), max_delay) * jitter
+    _check_retry_deadline(exc, elapsed + delay, total_timeout)
+    return delay
 
 
 async def async_retry_call(
@@ -55,30 +81,11 @@ async def async_retry_call(
         try:
             return await fn()
         except Exception as exc:
-            error_cls = classify_error(exc)
-
-            if error_cls == FatalError:
-                raise FatalError(str(exc)) from exc
-
-            if issubclass(error_cls, _NO_RETRY_TYPES):
-                raise error_cls(str(exc)) from exc
-
-            if attempt >= max_retries:
-                raise RetryableError(f"Max retries ({max_retries}) exceeded: {exc}") from exc
-
-            elapsed = time.monotonic() - start
-            if elapsed >= total_timeout:
-                raise RetryableError(f"Total timeout ({total_timeout}s) exceeded: {exc}") from exc
-
-            retry_after = _get_retry_after(exc)
-            if retry_after is not None:
-                delay = retry_after
-            else:
-                delay = _compute_backoff(attempt, base_delay, max_delay)
-
-            remaining = total_timeout - elapsed
-            delay = min(delay, remaining)
-
+            delay = _retry_delay(
+                exc, attempt, max_retries=max_retries, base_delay=base_delay,
+                max_delay=max_delay, jitter=0.5 + random.random(),
+                elapsed=time.monotonic() - start, total_timeout=total_timeout,
+            )
             logger.warning(
                 "Attempt %d/%d failed: %s. Retrying in %.2fs...",
                 attempt + 1,
@@ -87,6 +94,7 @@ async def async_retry_call(
                 delay,
             )
             await asyncio.sleep(delay)
+            _check_retry_deadline(exc, time.monotonic() - start, total_timeout)
 
     raise RetryableError("Unexpected retry loop exit")
 
@@ -105,30 +113,11 @@ def sync_retry_call(
         try:
             return fn()
         except Exception as exc:
-            error_cls = classify_error(exc)
-
-            if error_cls == FatalError:
-                raise FatalError(str(exc)) from exc
-
-            if issubclass(error_cls, _NO_RETRY_TYPES):
-                raise error_cls(str(exc)) from exc
-
-            if attempt >= max_retries:
-                raise RetryableError(f"Max retries ({max_retries}) exceeded: {exc}") from exc
-
-            elapsed = time.monotonic() - start
-            if elapsed >= total_timeout:
-                raise RetryableError(f"Total timeout ({total_timeout}s) exceeded: {exc}") from exc
-
-            retry_after = _get_retry_after(exc)
-            if retry_after is not None:
-                delay = retry_after
-            else:
-                delay = _compute_backoff(attempt, base_delay, max_delay)
-
-            remaining = total_timeout - elapsed
-            delay = min(delay, remaining)
-
+            delay = _retry_delay(
+                exc, attempt, max_retries=max_retries, base_delay=base_delay,
+                max_delay=max_delay, jitter=0.5 + random.random(),
+                elapsed=time.monotonic() - start, total_timeout=total_timeout,
+            )
             logger.warning(
                 "Attempt %d/%d failed: %s. Retrying in %.2fs...",
                 attempt + 1,
@@ -137,5 +126,6 @@ def sync_retry_call(
                 delay,
             )
             time.sleep(delay)
+            _check_retry_deadline(exc, time.monotonic() - start, total_timeout)
 
     raise RetryableError("Unexpected retry loop exit")
