@@ -83,7 +83,7 @@ warning 明确提示这一限制。
 
 #### 不传 Schema
 
-只保证返回合法 JSON，不约束结构：
+json_object 模式下，上游通常返回合法 JSON，但不保证响应恰好包含一个 JSON 值（DeepSeek 实测会出现尾部多余内容）。本地解析失败会抛 `JSONParseError`，且不会触发 `content_fallbacks`。需要强约束结构请传 `schema=<PydanticModel>`，并预期本地解析或校验仍可能抛 `JSONParseError`：
 
 ```python
 result = await client.chat_json("gpt-5-mini", messages)
@@ -97,7 +97,7 @@ print(result.parsed)  # dict
 | Provider 族 | 模式 | 代表模型 | 说明 |
 |---|---|---|---|
 | `openai_gpt5` / `openai_o` / `gemini_25` / `gemini_3` / `doubao` / `doubao_seed` | json_schema | gpt-5-mini, o4-mini, gemini-2.5-flash | API 层面强制 Schema 约束，成功率最高 |
-| `openai_gpt4` / `deepseek` / `gemini` / `mimo` | json_object | gpt-4o, deepseek-v4-flash, mimo-v2.5-pro | API 保证合法 JSON，schema 通过 prompt 注入引导结构 |
+| `openai_gpt4` / `deepseek` / `gemini` / `mimo` | json_object | gpt-4o, deepseek-v4-flash, mimo-v2.5-pro | 上游通常返回合法 JSON，但不保证响应恰好包含一个 JSON 值；schema 通过 prompt 注入引导结构 |
 
 - json_schema 模式被 API 拒绝（400）时自动降级到 json_object + warning 日志
 - json_object 模式下自动将 schema 注入到最后一条 user message 中引导输出格式
@@ -122,11 +122,19 @@ result = await client.chat_json(
 ### chat_stream() — 流式输出
 
 ```python
-async for chunk in client.chat_stream("deepseek-v4-flash", messages):
-    print(chunk, end="")
+from llm_compat import IncompleteStreamError
+
+stream = client.chat_stream("deepseek-v4-flash", messages)
+try:
+    async for chunk in stream:
+        print(chunk, end="")
+except IncompleteStreamError:
+    print("\n流结束时没有 finish_reason，回答可能不完整")
+else:
+    print(f"\nfinish_reason: {stream.finish_reason}")  # stop、length、content_filter 等
 ```
 
-注意：流式模式不支持结构化 JSON 输出和响应端 content fallback。前置敏感词检测可部分覆盖流式场景。
+读完流后可从 `stream.finish_reason` 查看终态；没有非空 `finish_reason` 时会抛 `IncompleteStreamError`，即使上游已经发送 `[DONE]`。调用方提前停止迭代时不会校验终态，应调用 `await stream.aclose()` 关闭流。流式模式不支持结构化 JSON 输出和响应端 content fallback。前置敏感词检测可部分覆盖流式场景。
 
 ### chat_image() / chat_images() — 多模态
 
