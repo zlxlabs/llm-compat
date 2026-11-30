@@ -13,14 +13,19 @@ from llm_compat.retry import async_retry_call, sync_retry_call
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
-    "retry_after,request_time,sleep_lag,expected_sleeps,expected_requests",
+    "retry_after,request_time,sleep_lag,expected_sleeps,expected_requests,always_fail",
     [
-        pytest.param("2", 0.0, 0.0, [], [0.0], id="past-deadline"),
-        pytest.param(None, 0.0, 0.0, [], [0.0], id="backoff-past-deadline"),
-        pytest.param("0.1", 0.25, 0.0, [], [0.0], id="request-used-budget"),
-        pytest.param("0.1", 0.0, 0.0, [0.1], [0.0, 0.1], id="before-deadline"),
-        pytest.param("0.125", 0.125, 0.0, [], [0.0], id="equal-to-remaining"),
-        pytest.param("0.1", 0.0, 0.2, [0.1], [0.0], id="late-wake"),
+        pytest.param("2", 0.0, 0.0, [], [0.0], False, id="past-deadline"),
+        pytest.param(None, 0.0, 0.0, [], [0.0], False, id="backoff-past-deadline"),
+        pytest.param("0.1", 0.25, 0.0, [], [0.0], False, id="request-used-budget"),
+        pytest.param("0.1", 0.0, 0.0, [0.1], [0.0, 0.1], False, id="before-deadline"),
+        pytest.param("0.125", 0.125, 0.0, [], [0.0], False, id="equal-to-remaining"),
+        pytest.param("0.1", 0.0, 0.2, [0.1], [0.0], False, id="late-wake"),
+        # The fourth backoff would put the next request at 0.46875s, past 0.25s.
+        pytest.param(
+            None, 0.0, 0.0, [0.03125, 0.0625, 0.125], [0.0, 0.03125, 0.09375, 0.21875],
+            True, id="cumulative-backoff",
+        ),
     ],
 )
 async def test_retry_deadline(
@@ -31,7 +36,10 @@ async def test_retry_deadline(
     sleep_lag: float,
     expected_sleeps: list[float],
     expected_requests: list[float],
+    always_fail: bool,
 ) -> None:
+    total_timeout = 0.25
+    base_delay = 0.03125 if always_fail else 1.0
     now = 0.0
     sleeps: list[float] = []
     requests: list[float] = []
@@ -47,11 +55,14 @@ async def test_retry_deadline(
     # Patch only the retry module's clock and sleep, not the event loop's clock.
     monkeypatch.setattr(retry, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
     monkeypatch.setattr(retry, "asyncio", SimpleNamespace(sleep=async_sleep))
+    monkeypatch.setattr(retry, "random", SimpleNamespace(random=lambda: 0.5))
 
     def handle(request: httpx.Request) -> httpx.Response:
         nonlocal now
         assert request.method == "POST"
         requests.append(now)
+        if always_fail:
+            return httpx.Response(503)
         if len(requests) == 1:
             now += request_time
             headers = {"Retry-After": retry_after} if retry_after is not None else {}
@@ -65,26 +76,29 @@ async def test_retry_deadline(
             with httpx.Client(transport=transport) as client:
                 return sync_retry_call(
                     lambda: client.post("http://test/chat").raise_for_status().text,
-                    total_timeout=0.25,
+                    max_retries=100, base_delay=base_delay, total_timeout=total_timeout,
                 )
         async with httpx.AsyncClient(transport=transport) as client:
             async def post() -> str:
                 return (await client.post("http://test/chat")).raise_for_status().text
 
-            return await async_retry_call(post, total_timeout=0.25)
+            return await async_retry_call(
+                post, max_retries=100, base_delay=base_delay, total_timeout=total_timeout,
+            )
 
-    if len(expected_requests) == 1:
+    if always_fail or len(expected_requests) == 1:
         with pytest.raises(RetryableError) as exc_info:
             await run()
         assert type(exc_info.value) is RetryableError
         cause = exc_info.value.__cause__
         assert isinstance(cause, httpx.HTTPStatusError)
-        assert cause.response.status_code == 429
-        assert str(exc_info.value) == f"Total timeout (0.25s) exceeded: {cause}"
+        assert cause.response.status_code == (503 if always_fail else 429)
+        assert str(exc_info.value) == f"Total timeout ({total_timeout}s) exceeded: {cause}"
     else:
         assert await run() == "ok"
-    assert sleeps == expected_sleeps
     assert requests == expected_requests
+    assert all(request_at < total_timeout for request_at in requests)
+    assert sleeps == expected_sleeps
 
 
 class TestAsyncRetryCall:
