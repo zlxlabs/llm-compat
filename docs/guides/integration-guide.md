@@ -134,7 +134,7 @@ else:
     print(f"\nfinish_reason: {stream.finish_reason}")  # stop、length、content_filter 等
 ```
 
-读完流后可从 `stream.finish_reason` 查看终态；没有非空 `finish_reason` 时会抛 `IncompleteStreamError`，即使上游已经发送 `[DONE]`。调用方提前停止迭代时不会校验终态，应调用 `await stream.aclose()` 关闭流。流式模式不支持结构化 JSON 输出和响应端 content fallback。前置敏感词检测可部分覆盖流式场景。
+读完流后可从 `stream.finish_reason` 查看终态；没有非空 `finish_reason` 时会抛 `IncompleteStreamError`，即使上游已经发送 `[DONE]`。调用方提前停止迭代时不会校验终态，连接会随引用释放自动归还连接池；如需立即显式释放，可调用 `await stream.aclose()`。流式模式不支持结构化 JSON 输出和响应端 content fallback。前置敏感词检测可部分覆盖流式场景。
 
 ### chat_image() / chat_images() — 多模态
 

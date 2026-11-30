@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+from contextlib import suppress
+
 import httpx
 import pytest
 from pytest_httpx import HTTPXMock
@@ -128,3 +131,59 @@ async def test_early_break_and_aclose_do_not_check_stream_terminal(
 
     assert chunks == ["prefix"]
     assert stream.finish_reason is None
+
+
+@pytest.mark.asyncio
+async def test_inline_break_releases_connection_without_aclose() -> None:
+    """旧写法 async for + break 后连接必须释放（review R1-C P1 引用环回归锁）。"""
+    client_disconnected = asyncio.Event()
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head = await reader.readuntil(b"\r\n\r\n")
+        length = int(
+            next(
+                field.split(b":", 1)[1]
+                for field in head.lower().split(b"\r\n")
+                if field.startswith(b"content-length:")
+            )
+        )
+        await reader.readexactly(length)
+        # 上游持续生成：只发首个 SSE 块，声明大 Content-Length 后持住连接。
+        writer.write(
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/event-stream\r\n"
+            b"Content-Length: 100000\r\n"
+            b"\r\n"
+            b'data: {"choices":[{"delta":{"content":"prefix"},'
+            b'"finish_reason":null}]}\n\n'
+        )
+        await writer.drain()
+        with suppress(ConnectionResetError, BrokenPipeError):
+            await reader.read()  # 客户端断开时返回 b""，异常重置时抛错
+        writer.close()
+        client_disconnected.set()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        async with LLMClient(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            api_key="sk-test",
+            timeout=5.0,
+            max_retries=0,
+        ) as client:
+            # 内联创建流对象：循环退出后调用方不保留任何引用。
+            async for chunk in client.chat_stream(
+                "gpt-4o", [{"role": "user", "content": "hi"}]
+            ):
+                assert chunk == "prefix"
+                break
+            # 不调 aclose、不触发 gc：asyncio 的 asyncgen finalizer 在引用
+            # 计数归零后调度 aclose 任务，只需让事件循环跑若干拍让它完成。
+            for _ in range(50):
+                await asyncio.sleep(0)
+            assert client_disconnected.is_set(), (
+                "break 后连接未被服务端观测为关闭"
+            )
+    finally:
+        server.close()

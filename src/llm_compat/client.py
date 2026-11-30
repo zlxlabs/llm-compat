@@ -19,17 +19,66 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
 
+class _StreamState:
+    """SSE 循环向公开流对象回写终态的小状态盒。
+
+    生成器帧只允许捕获 http/payload/state，不得捕获 ChatStream 本身：
+    ChatStream 持有生成器、生成器帧再捕获 self 会形成引用环，调用方
+    break 丢弃引用后流无法按引用计数终结，连接释放被推迟到循环垃圾
+    回收，占满默认连接池后同一客户端后续请求 PoolTimeout（review R1-C P1）。
+    """
+
+    __slots__ = ("finish_reason",)
+
+    def __init__(self) -> None:
+        self.finish_reason: str | None = None
+
+
+async def _iterate_sse_stream(
+    http: httpx.AsyncClient,
+    payload: dict[str, Any],
+    state: _StreamState,
+) -> AsyncGenerator[str, None]:
+    async with http.stream(
+        "POST", "/chat/completions", json=payload
+    ) as response:
+        response.raise_for_status()
+        async for line in response.aiter_lines():
+            if not line.startswith("data: "):
+                continue
+            data_str = line[6:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data_str)
+                choices = chunk.get("choices", [])
+                if not choices:
+                    continue
+                choice = choices[0]
+                finish_reason = choice.get("finish_reason")
+                if isinstance(finish_reason, str) and finish_reason:
+                    state.finish_reason = finish_reason
+                delta = choice.get("delta", {})
+                content = delta.get("content")
+                if content:
+                    yield content
+            except (json.JSONDecodeError, IndexError, KeyError):
+                continue
+
+
 class ChatStream(AsyncIterator[str]):
     def __init__(self, http: httpx.AsyncClient, payload: dict[str, Any]) -> None:
         self._http = http
         self._payload = payload
-        self._finish_reason: str | None = None
+        self._state = _StreamState()
         self._finished = False
-        self._iterator = self._iterate()
+        # 生成器不捕获 self：调用方丢弃引用后，流对象与生成器按引用计数
+        # 立即终结，连接随之释放（与裸 async generator 行为一致）。
+        self._iterator = _iterate_sse_stream(http, payload, self._state)
 
     @property
     def finish_reason(self) -> str | None:
-        return self._finish_reason
+        return self._state.finish_reason
 
     def __aiter__(self) -> ChatStream:
         return self
@@ -41,7 +90,7 @@ class ChatStream(AsyncIterator[str]):
             return await self._iterator.__anext__()
         except StopAsyncIteration:
             self._finished = True
-            if self._finish_reason is None:
+            if self._state.finish_reason is None:
                 raise IncompleteStreamError(
                     "stream ended without a finish_reason"
                 ) from None
@@ -55,33 +104,6 @@ class ChatStream(AsyncIterator[str]):
             return
         self._finished = True
         await self._iterator.aclose()
-
-    async def _iterate(self) -> AsyncGenerator[str, None]:
-        async with self._http.stream(
-            "POST", "/chat/completions", json=self._payload
-        ) as response:
-            response.raise_for_status()
-            async for line in response.aiter_lines():
-                if not line.startswith("data: "):
-                    continue
-                data_str = line[6:].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data_str)
-                    choices = chunk.get("choices", [])
-                    if not choices:
-                        continue
-                    choice = choices[0]
-                    finish_reason = choice.get("finish_reason")
-                    if isinstance(finish_reason, str) and finish_reason:
-                        self._finish_reason = finish_reason
-                    delta = choice.get("delta", {})
-                    content = delta.get("content")
-                    if content:
-                        yield content
-                except (json.JSONDecodeError, IndexError, KeyError):
-                    continue
 
 
 class LLMClient(BaseClient):
