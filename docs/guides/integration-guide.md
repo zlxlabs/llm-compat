@@ -684,7 +684,7 @@ networks:
     external: true
 ```
 
-Collector 的任何故障都**不影响** chat 功能（fire-and-forget，不可达时静默跳过）。
+Collector 上报失败（含非 2xx）时记录 WARNING 并丢弃该条上报，chat 主路径继续。
 
 ### 日常运维
 
@@ -902,7 +902,7 @@ v0.6.0 只提供模型级事实。transport 内每次 HTTP retry、脱敏错误�
 
 ### Q: Collector 挂了会影响 chat 吗？
 
-不会。上报是 fire-and-forget，Collector 不可用时静默跳过。
+不会改变 chat 的结果。上报失败（含非 2xx）时记录 WARNING，主路径继续。
 
 ### Q: 多个项目怎么区分拒绝来源？
 

@@ -28,9 +28,14 @@ def _fetch_words_from_url(url: str) -> list[str] | None:
     try:
         with httpx.Client(timeout=5.0) as http:
             resp = http.get(url)
+            resp.raise_for_status()
             return _parse_plain_text(resp.text)
-    except Exception:
-        logger.debug("Failed to fetch keywords from %s", url)
+    except Exception as exc:
+        reason = (
+            exc.response.status_code if isinstance(exc, httpx.HTTPStatusError)
+            else type(exc).__name__
+        )
+        logger.warning("Failed to fetch keywords from %s (%s)", url, reason)
         return None
 
 

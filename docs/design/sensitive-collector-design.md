@@ -14,9 +14,9 @@
 | D3 | 词表热重载 | 加入 | 实现简单，新词分钟级生效 |
 | D4 | 自动候选词提取 | 延后 | 需分词依赖，先积累数据 |
 | D5 | 统计看板 UI | 延后 | 初期 GET /stats JSON 够用 |
-| D6 | 降级缓存 | 加入 | 符合库的降级哲学 |
+| D6 | 上报失败处理 | WARNING 后丢弃，不缓存、不重试 | collector 是尽力而为（best-effort）的旁路遥测，丢失单条上报不属于主路径数据丢失 |
 | D7 | 输入摘要 | 含前 200 字 | 无摘要则无法学习 |
-| D8 | 上报模式 | Fire-and-forget | 不影响主路径延迟 |
+| D8 | 上报模式 | Best-effort | 上报失败不改变主路径结果 |
 
 ## 系统架构
 
@@ -52,26 +52,21 @@
 1. 请求被拒绝（fallback 触发）
    │
    ▼
-2. llm-compat fire-and-forget 上报
-   POST /refusals {model, error_type, input_preview, source_project, ts}
+2. llm-compat 尽力上报：POST /refusals
    │                            │
-   │  collector 可用             │  collector 不可用
+   │  HTTP 2xx                  │  非 2xx 或请求异常
    ▼                            ▼
-3a. 写入 SQLite              3b. 写入本地 JSONL 缓存
-                                  │
-                                  │ collector 恢复后
-                                  ▼
-                              3c. 自动上传缓存内容
+3a. collector 写入 SQLite     3b. 客户端打 WARNING 后丢弃，不缓存、不重试
    │
    ▼
 4. 人工审核拒绝日志
    POST /words {"word": "xxx"}
    │
    ▼
-5. 词表更新 → /words/hash 变化
+5. 词表更新 → /words.txt 内容变化
    │
    ▼
-6. 各项目后台轮询检测到 hash 变更
+6. 各项目后台轮询拉取成功后更新词表及本地版本
    │
    ▼
 7. 重建 SensitiveDetector（热重载）
@@ -87,8 +82,8 @@
     │
     ├─ HAPPY: collector 可用 → SQLite → 审核 → 词表
     ├─ NIL:   input_preview 为空 → 仍记录元数据
-    ├─ ERROR: collector 不可用 → 本地 JSONL → 恢复后上传
-    └─ EDGE:  collector 返回 5xx → 同 ERROR 路径
+    ├─ ERROR: collector 请求异常 → WARNING 后丢弃，不缓存、不重试
+    └─ EDGE:  collector 返回非 2xx → 同 ERROR 路径
 ```
 
 ## Collector 服务设计
@@ -145,11 +140,13 @@ POST /refusals
 
 GET /words
   Response: {"words": ["word1", "word2", ...], "hash": "abc123", "count": 42}
-  客户端用 /words/hash 轻量轮询检测变更，变更时再调 /words 拉取全量
 
 GET /words/hash
   Response: {"hash": "abc123"}
-  用途: 轻量变更检测
+  用途: 查询词表 hash（llm-compat 客户端不轮询此端点）
+
+GET /words.txt
+  Response: 纯文本，每行一词，供 llm-compat 客户端轮询
 
 POST /words
   Body: {word}
@@ -187,85 +184,30 @@ client = LLMClient(
 
 | 文件 | 变更 |
 |------|------|
-| `_base.py` | `__init__` 新增 collector 参数; `_chat_orchestrator` 在 fallback 时触发上报 |
-| `sensitive.py` | 新增 `from_url()` 类方法; 新增 `reload()` 方法 |
-| `_collector.py` (新) | CollectorClient: 上报/拉取/降级缓存/热重载 |
-| `__init__.py` | 导出 CollectorClient |
+| `_base.py` | 装配可选的 CollectorClient 和 URL 词表 |
+| `client.py` | `LLMClient._report_call_refusals` 上报拒绝事件 |
+| `_collector.py` | 内部 CollectorClient：上报拒绝事件 |
+| `_keyword_cache.py` | 拉取和轮询 URL 词表，维护本地词表版本 |
 
 ### CollectorClient 设计
 
-```python
-class CollectorClient:
-    def __init__(
-        self,
-        url: str,
-        project: str = "",
-        preview_length: int = 200,
-        poll_interval: int = 300,        # 热重载轮询间隔（秒）
-        cache_dir: str | None = None,    # 降级缓存目录
-    ): ...
+`LLMClient` 等待 `CollectorClient.report_refusal` 发送拒绝事件。`report_refusal` 内的
+`try/except` 是旁路隔离边界：非 2xx 或请求异常只记一条 WARNING（状态码或异常类名，不含请求或响应正文），
+随后丢弃该条遥测，不写本地缓存、不重试，也不改变主路径结果。
 
-    async def report_refusal(
-        self,
-        model: str,
-        error_type: str,
-        input_text: str,
-        provider: str = "",
-    ) -> None:
-        """Fire-and-forget 上报。失败时写本地缓存。"""
-
-    async def fetch_words(self) -> list[str]:
-        """拉取词表。失败时返回缓存版本。"""
-
-    async def check_update(self) -> bool:
-        """检查词表是否有更新（对比 hash）。"""
-
-    async def _upload_cached(self) -> None:
-        """上传本地缓存的拒绝事件。"""
-
-    def start_polling(self) -> None:
-        """启动后台热重载轮询线程。"""
-
-    def stop_polling(self) -> None:
-        """停止轮询。"""
-```
-
-### _chat_orchestrator 集成点
-
-在 `_base.py` 的 fallback 路径中，拒绝被检测到时：
-
-```python
-# 在 fallback loop 内，detect_refusal 返回 True 后:
-if self._collector:
-    # messages_to_text: 取所有 role=user 的 content 拼接，截取前 preview_length 字符
-    preview = self._collector.extract_preview(messages)
-    # fire-and-forget: 不阻塞主流程
-    asyncio.create_task(self._collector.report_refusal(
-        model=model,
-        error_type="refusal_detected",
-        input_text=preview,
-        provider=provider,
-    ))
-```
-
-**热重载启动时机**: `LLMClient` 在首次 `chat()` 调用时，检查 `_collector` 是否已启动 polling，未启动则通过 `asyncio.create_task` 启动 polling coroutine（而非线程，避免 thread-vs-event-loop 问题）。`SyncLLMClient` 使用后台线程 + `httpx.Client` 同步拉取。
-
-**缓存上传时机**: 每次 `report_refusal` 成功时，顺带检查本地缓存是否有待上传内容。成功上传的条目即清理，失败条目保留等待下次重试。
+**词表热重载**：URL 首次使用时拉取，随后由 `_keyword_cache.py` 在后台线程轮询。
+非 2xx 或请求异常不替换旧词表、不增加版本；首次拉取失败时，URL 词表为空。
+成功的空词表仍可清空旧词表。
 
 ## Error & Rescue Map
 
 ```
-方法/路径                    | 失败场景                | 处理           | 用户影响
------------------------------|------------------------|----------------|------------------
-CollectorClient.report()     | collector 不可用        | 写本地 JSONL    | 无（fire-and-forget）
-CollectorClient.report()     | 本地缓存目录不可写      | log warning     | 丢失该条记录
-CollectorClient.fetch_words()| collector 不可用        | 用缓存词表      | 用旧词表，不影响功能
-CollectorClient.fetch_words()| 首次启动且无缓存        | 返回空列表      | 仅用手动词表
-CollectorClient.check_update | collector 不可用        | 保持当前词表    | 无
-CollectorClient._upload_cache| 部分上传失败            | 保留失败条目    | 下次重试
-热重载线程                   | 异常                   | log + 继续轮询  | 词表不更新
-Collector POST /refusals     | SQLite 写入失败         | 500 + log      | 客户端走降级
-Collector GET /words         | SQLite 读取失败         | 500 + log      | 客户端用缓存
+路径                          | 失败场景               | 处理                   | 用户影响
+------------------------------|------------------------|------------------------|-------------------------
+CollectorClient.report_refusal| 请求异常或非 2xx       | WARNING 后丢弃单条上报 | chat 结果不变
+词表 URL 轮询                 | 请求异常或非 2xx       | WARNING，保留词表和版本| 继续用旧词表
+词表 URL 首次拉取             | 请求异常或非 2xx       | WARNING，URL 词表为空  | 不加载远程词表
+Collector POST /refusals     | SQLite 写入失败        | 500 + log              | 客户端打 WARNING 后丢弃上报
 ```
 
 **关键原则: collector 的任何故障都不影响 llm-compat 的核心 chat 功能。**
@@ -277,7 +219,6 @@ Collector GET /words         | SQLite 读取失败         | 500 + log      | �
 | input_preview 含敏感内容 | 低 | 私有部署 + Docker 内网 + 可配置截取长度 |
 | collector API 无认证 | 低 | 仅 Docker 内网可访问，不暴露公网 |
 | SQLite 文件权限 | 低 | Docker volume 标准权限 |
-| 缓存 JSONL 含敏感内容 | 低 | 存储在容器内部，collector 恢复后上传成功即清理，失败条目保留重试 |
 | 词表投毒（恶意加词导致误跳过） | 中 | 人工审核 POST /words，不自动提取 |
 
 ## 部署
@@ -323,9 +264,9 @@ LLM_COMPAT_COLLECTOR_PROJECT=my-project
 
 ### Phase 1: 核心闭环（本次）
 - [ ] Collector 服务: POST /refusals, GET /words, GET /words/hash, POST /words, GET /stats
-- [ ] llm-compat: CollectorClient + _base.py 集成 + SensitiveDetector.reload()
-- [ ] 降级缓存: 本地 JSONL + 恢复上传
-- [ ] 热重载: 后台轮询 + hash 检测
+- [ ] llm-compat: CollectorClient 拒绝事件上报
+- [x] 上报失败（含非 2xx）打 WARNING 后丢弃，不缓存、不重试
+- [ ] 热重载: 轮询 `/words.txt` + 本地版本计数
 - [ ] 测试: collector mock + 端到端
 - [ ] Docker 部署配置
 

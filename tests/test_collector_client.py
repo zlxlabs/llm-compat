@@ -1,127 +1,107 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
-from unittest.mock import AsyncMock
+import logging
+from functools import partial
 
+import httpx
 import pytest
 
 from llm_compat._collector import CollectorClient
 from llm_compat.refusal import RefusalEvidence
 
 
-@pytest.fixture
-def mock_http() -> AsyncMock:
-    return AsyncMock()
-
-
-@pytest.fixture
-def tmp_cache(tmp_path: Path) -> Path:
-    return tmp_path / "cache.jsonl"
-
-
 class TestReportRefusal:
     @pytest.mark.asyncio
-    async def test_report_success(self, mock_http: AsyncMock, tmp_cache: Path):
-        mock_http.post.return_value = AsyncMock(status_code=201)
+    async def test_report_success(self, monkeypatch, caplog):
+        requests: list[httpx.Request] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(201)
+
+        transport = httpx.MockTransport(handle)
+        monkeypatch.setattr(httpx, "AsyncClient", partial(httpx.AsyncClient, transport=transport))
         client = CollectorClient(
-            url="http://localhost:8234",
+            url="http://collector.test/",
             project="test-project",
-            cache_path=tmp_cache,
-            http=mock_http,
+            api_key="test-key",
         )
-        await client.report_refusal(
-            model="deepseek-v4",
-            provider="deepseek",
-            detection_layer="http_error",
-            http_status=500,
-            input_text="这是测试内容，前200字会被截取",
-            response_preview="sensitive_words_detected",
-            evidence=RefusalEvidence(
-                True, "structured_signal", signal="finish_reason=content_filter"
-            ).to_dict(),
-        )
-        mock_http.post.assert_called_once()
-        call_kwargs = mock_http.post.call_args
-        body = call_kwargs.kwargs.get("json") or call_kwargs[1].get("json")
-        assert body["model"] == "deepseek-v4"
-        assert body["source_project"] == "test-project"
-        assert body["detection_layer"] == "http_error"
-        assert body["http_status"] == 500
-        assert body["evidence"]["layer"] == "structured_signal"
+        try:
+            await client.report_refusal(
+                model="deepseek-v4",
+                provider="deepseek",
+                detection_layer="http_error",
+                http_status=500,
+                input_text="这是测试内容，前200字会被截取",
+                response_preview="sensitive_words_detected",
+                evidence=RefusalEvidence(
+                    True, "structured_signal", signal="finish_reason=content_filter"
+                ).to_dict(),
+            )
+        finally:
+            await client.close()
+
+        (request,) = requests
+        assert request.method == "POST"
+        assert str(request.url) == "http://collector.test/refusals"
+        assert request.headers["Authorization"] == "Bearer test-key"
+        assert json.loads(request.content) == {
+            "model": "deepseek-v4",
+            "provider": "deepseek",
+            "source_project": "test-project",
+            "request_id": "",
+            "input_preview": "这是测试内容，前200字会被截取",
+            "response_preview": "sensitive_words_detected",
+            "message_count": 0,
+            "has_images": False,
+            "detection_layer": "http_error",
+            "http_status": 500,
+            "finish_reason": None,
+            "fallback_model": None,
+            "fallback_chain": None,
+            "evidence": {
+                "is_refusal": True,
+                "layer": "structured_signal",
+                "signal": "finish_reason=content_filter",
+                "matched_text": "",
+                "match_position": -1,
+                "content_length": 0,
+                "finish_reason": None,
+            },
+        }
+        assert caplog.record_tuples == []
 
     @pytest.mark.asyncio
-    async def test_report_falls_back_to_cache(self, mock_http: AsyncMock, tmp_cache: Path):
-        mock_http.post.side_effect = Exception("connection refused")
-        client = CollectorClient(
-            url="http://localhost:8234",
-            project="test-project",
-            cache_path=tmp_cache,
-            http=mock_http,
-        )
-        await client.report_refusal(
-            model="deepseek-v4",
-            detection_layer="structured_signal",
-            input_text="test",
-        )
-        assert tmp_cache.exists()
-        lines = tmp_cache.read_text().strip().split("\n")
-        assert len(lines) == 1
-        record = json.loads(lines[0])
-        assert record["model"] == "deepseek-v4"
+    @pytest.mark.parametrize("status", [302, 401, 422, 500, None], ids=[
+        "302", "401", "422", "500", "connect-error",
+    ])
+    async def test_report_failure_warns_and_discards(self, status, caplog, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        attempts = 0
 
+        def handle(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            if status is None:
+                raise httpx.ConnectError("private response detail", request=request)
+            return httpx.Response(status, text="private response detail")
 
-class TestFetchWords:
-    @pytest.mark.asyncio
-    async def test_fetch_words_success(self, mock_http: AsyncMock, tmp_cache: Path):
-        from unittest.mock import MagicMock
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            client = CollectorClient(url="http://collector.test", http=http)
+            await client.report_refusal(
+                model="deepseek-v4",
+                input_text="private prompt",
+                response_preview="private preview",
+            )
 
-        resp_mock = MagicMock()
-        resp_mock.status_code = 200
-        resp_mock.json.return_value = {"words": ["词1", "词2"], "hash": "abc", "count": 2}
-        mock_http.get.return_value = resp_mock
-
-        client = CollectorClient(
-            url="http://localhost:8234",
-            cache_path=tmp_cache,
-            http=mock_http,
-        )
-        words = await client.fetch_words()
-        assert words == ["词1", "词2"]
-
-    @pytest.mark.asyncio
-    async def test_fetch_then_check_update_detects_change(
-        self, mock_http: AsyncMock, tmp_cache: Path,
-    ):
-        from unittest.mock import MagicMock
-
-        resp1 = MagicMock()
-        resp1.json.return_value = {"words": ["词1"], "hash": "aaa", "count": 1}
-        mock_http.get.return_value = resp1
-
-        client = CollectorClient(url="http://localhost:8234", cache_path=tmp_cache, http=mock_http)
-        await client.fetch_words()
-
-        resp2 = MagicMock()
-        resp2.json.return_value = {"hash": "bbb"}
-        mock_http.get.return_value = resp2
-        assert await client.check_update() is True
-
-        resp3 = MagicMock()
-        resp3.json.return_value = {"hash": "bbb"}
-        mock_http.get.return_value = resp3
-        assert await client.check_update() is False
-
-    @pytest.mark.asyncio
-    async def test_fetch_words_failure_returns_empty(self, mock_http: AsyncMock, tmp_cache: Path):
-        mock_http.get.side_effect = Exception("connection refused")
-        client = CollectorClient(
-            url="http://localhost:8234",
-            cache_path=tmp_cache,
-            http=mock_http,
-        )
-        words = await client.fetch_words()
-        assert words == []
+        assert attempts == 1
+        reason = "ConnectError" if status is None else status
+        assert caplog.record_tuples == [
+            ("llm_compat._collector", logging.WARNING, f"collector report failed ({reason})"),
+        ]
+        assert "private" not in caplog.text
+        assert list(tmp_path.iterdir()) == []
 
 
 class TestExtractPreview:

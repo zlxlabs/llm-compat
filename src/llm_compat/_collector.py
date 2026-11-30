@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import json
 import logging
-from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import httpx
 
@@ -16,18 +14,15 @@ class CollectorClient:
         url: str,
         project: str = "",
         preview_length: int = 200,
-        cache_path: Path | str | None = None,
         api_key: str = "",
         http: Any = None,
     ) -> None:
         self._url = url.rstrip("/")
         self._project = project
         self._preview_length = preview_length
-        self._cache_path = Path(cache_path) if cache_path else None
         self._api_key = api_key
         self._http = http
         self._own_http: httpx.AsyncClient | None = None
-        self._words_hash: str = ""
 
     def _auth_headers(self) -> dict[str, str]:
         if self._api_key:
@@ -78,43 +73,15 @@ class CollectorClient:
         }
         try:
             http = self._get_http()
-            await http.post(f"{self._url}/refusals", json=body)
-        except Exception:
-            logger.debug("Collector unavailable, caching refusal locally")
-            self._write_cache(body)
-
-    def _write_cache(self, record: dict[str, Any]) -> None:
-        if self._cache_path is None:
-            return
-        try:
-            self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._cache_path.open("a") as f:
-                f.write(json.dumps(record, ensure_ascii=False) + "\n")
-        except Exception:
-            logger.warning("Failed to write refusal cache", exc_info=True)
-
-    async def fetch_words(self) -> list[str]:
-        try:
-            http = self._get_http()
-            resp = await http.get(f"{self._url}/words")
-            data = resp.json()
-            self._words_hash = data.get("hash", "")
-            return cast(list[str], data.get("words", []))
-        except Exception:
-            logger.debug("Collector unavailable, returning empty word list")
-            return []
-
-    async def check_update(self) -> bool:
-        try:
-            http = self._get_http()
-            resp = await http.get(f"{self._url}/words/hash")
-            new_hash = resp.json().get("hash", "")
-            if new_hash and new_hash != self._words_hash:
-                self._words_hash = new_hash
-                return True
-            return False
-        except Exception:
-            return False
+            resp = await http.post(f"{self._url}/refusals", json=body)
+            resp.raise_for_status()
+        except Exception as exc:
+            # Best-effort telemetry: isolate failures from the chat result.
+            reason = (
+                exc.response.status_code if isinstance(exc, httpx.HTTPStatusError)
+                else type(exc).__name__
+            )
+            logger.warning("collector report failed (%s)", reason)
 
     def extract_preview(self, messages: list[dict[str, Any]]) -> str:
         parts: list[str] = []
