@@ -8,11 +8,12 @@ from functools import partial
 from pathlib import Path
 from threading import Barrier, Event
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 
-from collector.app import create_app
+from collector.app import _init_db, create_app
 
 
 def test_memory_paths_are_rejected_and_file_database_starts(
@@ -36,6 +37,18 @@ def test_memory_paths_are_rejected_and_file_database_starts(
     with TestClient(create_app(db_path)) as client:
         assert client.get("/words").status_code == 200
     assert connect_calls > 0
+
+
+def test_wal_mode_failure_names_database_and_actual_mode() -> None:
+    conn = Mock()
+    conn.execute.return_value.fetchone.return_value = ("delete",)
+    db_path = "/var/lib/collector.db"
+
+    with pytest.raises(RuntimeError) as error:
+        _init_db(conn, db_path)
+
+    assert db_path in str(error.value)
+    assert "journal_mode='delete'" in str(error.value)
 
 
 def test_concurrent_refusals_commit_every_201(tmp_path: Path) -> None:
