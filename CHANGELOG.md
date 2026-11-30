@@ -4,9 +4,47 @@
 
 0.6.1–0.7.3 是本分支上的中间版本号，从未打 tag 发布，因此合并到 0.8.0 说明中。
 早于 0.7.0 的变更未记录于此，请查阅 git log。当前已发布的 tag 为 `v0.2.0`、`v0.6.0`、
-`v0.8.0`、`v0.9.0`、`v0.9.1`、`v0.10.0`，以及本次的 `v0.11.0`。
+`v0.8.0`、`v0.9.0`、`v0.9.1`、`v0.10.0`、`v0.11.0`，以及本次的 `v0.12.0`。
 
 ## [Unreleased]
+
+## [0.12.0] - 2026-11-30
+
+### Changed
+
+- `chat_stream()` 现在返回 `ChatStream` 对象，`async for` 用法不变，读完后可通过
+  `.finish_reason` 查看终态。若读完仍未收到非空的 `finish_reason`，会抛出新的
+  `IncompleteStreamError`（继承 `RetryableError`）；仅收到 `[DONE]` 不算正常结束。(#64)
+- 同步和异步重试中，若本次等待会达到或越过 `total_timeout`，立即抛出 `RetryableError`；
+  不再缩短等待，也不会在期限到达后补发请求。(#62)
+- collector 未配置 `COLLECTOR_API_KEY` 时写路由返回 503，不再静默放行；读路由不受影响。
+  Docker Compose 会将可选 `.env` 文件中的 key 传入容器。(#67)
+- collector 词条写入拒绝空词、首尾带空白或会被 `splitlines()` 拆开的词，返回 422。(#67)
+- collector 仅支持文件型 SQLite，使用 `:memory:` 会抛出 `ValueError`；升级后首次启动时
+  自动启用预写日志模式（WAL），并为旧库补上 `evidence` 列。(#60)
+- collector 的拒答本地缓存（D6）已废止；上报遇到非 2xx 响应或请求异常时只记 WARNING，
+  不影响聊天结果。(#61)
+
+### Fixed
+
+- 拉取远程词表时不再把非 2xx 响应正文当作词表；失败时记 WARNING 并保留原词表和版本，
+  成功拉取的空词表仍可清空缓存。(#61)
+- collector 为每次请求使用独立的 SQLite 连接，写入提交成功后才返回 201 或 204，失败时
+  回滚；`/stats` 从同一个快照读取统计数据。(#60)
+- collector 保存拒答上报中的 `evidence`，并在 `/stats` 的最近上报中返回；旧记录的证据为
+  `null`。拒答上报和词条新增不再静默忽略未知字段。(#60)
+- 图片请求的文本也参与敏感词预检，命中时仅改投支持视觉的候选；collector 预览使用同一套
+  文本提取规则，并忽略非字符串的文本片段。(#66)
+- 注册 provider 和导出能力表时，不再因复用一次性迭代器而丢失 `efforts` 推理档位。(#66)
+- 异步聊天先执行成功或失败回调，再向 collector 上报拒答，避免上报期间的取消跳过回调。(#64)
+- 集成指南澄清 `json_object` 不保证上游只返回一个 JSON 值；本地解析失败会抛出
+  `JSONParseError`，不会触发 `content_fallbacks`。(#64)
+- `/words.txt` 和词表哈希共用同一套词表序列化规则，合法词表的文本和哈希保持不变。(#67)
+
+### Removed
+
+- 废止拒答 collector 的本地 JSONL 缓存（D6），移除 `cache_path` 参数及未使用的
+  `CollectorClient.fetch_words()`、`check_update()` 方法。(#61)
 
 ## [0.11.0] - 2026-08-31
 
