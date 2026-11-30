@@ -1,6 +1,9 @@
 """Tests for sensitive word pre-detection in LLMClient."""
 from __future__ import annotations
 
+import json
+
+import httpx
 import pytest
 from pytest_httpx import HTTPXMock
 
@@ -70,6 +73,65 @@ class TestSensitivePrescan:
             assert result.content == "primary answer"
             assert result.fallback_from is None
             assert client.stats.prescan_skips == 0
+
+    @pytest.mark.parametrize(
+        ("suffix", "fallbacks", "expected_model", "action", "reason", "skips"),
+        [
+            ("敏感词", ["gemini-2.5-flash"], "gemini-2.5-flash", "skipped", "sensitive_match", 1),
+            ("敏感词", ["deepseek-v4", "unknown-vision"], "gpt-4.1-mini", "selected",
+             "no_eligible_fallback", 1),
+            ("正常问题", ["gemini-2.5-flash"], "gpt-4.1-mini", "selected", "prescan_miss", 0),
+        ],
+        ids=["eligible-vision", "no-eligible-vision", "miss"],
+    )
+    async def test_chat_image_prescan(
+        self, suffix: str, fallbacks: list[str], expected_model: str,
+        action: str, reason: str, skips: int,
+    ) -> None:
+        primary = "gpt-4.1-mini"
+        text = "请描述图片。" * 40 + suffix  # Put the keyword past the collector preview limit.
+        requests: list[bytes] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            requests.append(request.content)
+            return httpx.Response(200, json=_chat_response("answer"))
+
+        async with LLMClient(
+            base_url="https://api.test.com/v1",
+            api_key="sk-test",
+            content_fallbacks={primary: fallbacks},
+            sensitive_detector=SensitiveDetector(words=["敏感词"]),
+            strict_unknown_models=True,
+        ) as client:
+            client._http = httpx.AsyncClient(
+                base_url="https://api.test.com/v1", transport=httpx.MockTransport(handle),
+            )
+            image = await client.chat_image(
+                primary, text, image_data=b"\x00\xff", media_type="image/png",
+            )
+            assert [json.loads(body)["model"] for body in requests] == [expected_model]
+            assert json.loads(requests[0])["messages"] == [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": text},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AP8="}},
+                ],
+            }]
+            assert image.model == expected_model
+            assert image.trace is not None
+            assert [(d.model, d.action, d.reason) for d in image.trace.route_decisions] == [
+                (primary, action, reason),
+            ]
+            assert client.stats.prescan_skips == skips
+
+            if reason == "sensitive_match":
+                messages = [{"role": "user", "content": text}]
+                plain = await client.chat(primary, messages)
+                assert [json.loads(body)["model"] for body in requests] == [expected_model] * 2
+                assert json.loads(requests[1])["messages"] == messages
+                assert plain.trace is not None
+                assert plain.trace.route_decisions == image.trace.route_decisions
+                assert client.stats.prescan_skips - skips == skips
 
     async def test_sensitive_no_fallback_config_uses_primary(self, httpx_mock: HTTPXMock):
         httpx_mock.add_response(json=_chat_response("primary answer"))

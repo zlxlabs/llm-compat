@@ -16,14 +16,9 @@ from llm_compat import caps_schema, providers  # noqa: E402
 
 
 def _serialize_caps(family: str, caps: dict[str, Any]) -> dict[str, Any]:
-    caps_schema.validate_family_caps(family, caps)
-    efforts = sorted(caps["efforts"], key=providers._EFFORT_RANK.__getitem__)
-    return {
-        "disable_mode": caps["disable_mode"],
-        "efforts": efforts,
-        "supports_vision": caps["supports_vision"],
-        "json_mode": caps["json_mode"],
-    }
+    normalized_caps = caps_schema.validate_family_caps(family, caps)
+    efforts = sorted(normalized_caps["efforts"], key=providers._EFFORT_RANK.__getitem__)
+    return {**normalized_caps, "efforts": efforts}
 
 
 def _serialize_default_caps(caps: dict[str, Any], note: str) -> dict[str, Any]:

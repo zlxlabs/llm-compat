@@ -193,23 +193,15 @@ def register_provider(
     caps: dict[str, Any] | None = None,
 ) -> None:
     global _custom_patterns
-    if caps is not None:
-        validate_family_caps(family, caps)
+    normalized_caps = validate_family_caps(family, caps) if caps is not None else None
 
     entry = (pattern, family)
     if _custom_patterns:
         _custom_patterns = (entry,) + _custom_patterns
     else:
         _custom_patterns = (entry,)
-    if caps is not None:
-        # Caps values must be immutable scalars or explicitly normalized immutable
-        # containers; add any new fields here when the schema grows.
-        _FAMILY_CAPABILITIES[family] = {
-            "disable_mode": caps["disable_mode"],
-            "efforts": frozenset(caps["efforts"]),
-            "supports_vision": caps["supports_vision"],
-            "json_mode": caps["json_mode"],
-        }
+    if normalized_caps is not None:
+        _FAMILY_CAPABILITIES[family] = normalized_caps
 
 
 def set_custom_patterns(patterns: Any) -> None:

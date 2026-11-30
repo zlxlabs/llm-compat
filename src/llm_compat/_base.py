@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from ._collector import CollectorClient
 from ._compat import normalize_reasoning_effort
 from ._keyword_cache import get_cache_version, get_cached_keywords
+from ._messages import _message_text
 from ._trace import _CallTraceBuilder
 from ._types import ChatResult, LLMStats, TokenUsage
 from .errors import (
@@ -607,10 +608,7 @@ class BaseClient:
                 reason="prescan_unavailable",
             )
         else:
-            texts = [
-                msg.get("content", "") if isinstance(msg.get("content"), str) else ""
-                for msg in messages
-            ]
+            texts = [_message_text(msg) for msg in messages]
             if sensitive.contains_any(texts):
                 self.stats.record_prescan_skip()
                 needs_vision = self._has_vision_content(messages)
@@ -878,15 +876,6 @@ class BaseClient:
                                 evidence=evidence,
                                 attempt_layers={current_model: evidence.layer},
                             )
-                    elif response.data and not response.error:
-                        trace.add_model_attempt(
-                            model=current_model,
-                            provider=current_provider,
-                            json_mode=current_json_mode,
-                            trigger=trigger,
-                            outcome="response_received",
-                            latency_ms=attempt_latency_ms,
-                        )
 
                     try:
                         request = inner.send(response)

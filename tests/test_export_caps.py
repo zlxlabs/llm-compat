@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 CAPS_PATH = ROOT / "caps.json"
 EXPORT_SCRIPT = ROOT / "scripts" / "export_caps.py"
@@ -21,7 +23,7 @@ from llm_compat.caps_schema import (
     VALID_JSON_MODES,
     validate_family_caps,
 )
-from scripts.export_caps import build_caps_document
+from scripts.export_caps import build_caps_document, export_caps
 
 
 def _load_caps() -> dict[str, Any]:
@@ -93,7 +95,33 @@ def test_exported_family_caps_pass_schema_validation() -> None:
     document = build_caps_document()
 
     for family, caps in document["families"].items():
-        validate_family_caps(family, caps)
+        assert validate_family_caps(family, caps) == {
+            **caps, "efforts": frozenset(caps["efforts"]),
+        }
+
+
+@pytest.mark.parametrize("register", [False, True], ids=["direct-export", "after-registration"])
+def test_iterator_efforts_are_written_to_caps_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, register: bool,
+) -> None:
+    family = "vendor_iterator"
+    caps = {
+        "disable_mode": "na",
+        "efforts": iter(["high", "low"]),
+        "supports_vision": False,
+        "json_mode": "json_object",
+    }
+    monkeypatch.setattr(providers, "_FAMILY_CAPABILITIES", providers._FAMILY_CAPABILITIES.copy())
+    if register:
+        monkeypatch.setattr(providers, "_custom_patterns", None)
+        providers.register_provider("vendor-iterator-*", family, caps=caps)
+    else:
+        providers._FAMILY_CAPABILITIES[family] = caps
+
+    output = tmp_path / "caps.json"
+    export_caps(output)
+
+    assert json.loads(output.read_bytes())["families"][family]["efforts"] == ["low", "high"]
 
 
 def test_checked_in_caps_matches_export() -> None:
