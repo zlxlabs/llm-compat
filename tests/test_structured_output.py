@@ -350,18 +350,39 @@ class TestHooks:
 
 
 class TestMaxConcurrency:
-    async def test_concurrency_limits_parallel(self, httpx_mock: HTTPXMock) -> None:
+    @pytest.mark.parametrize("max_concurrency,expected_peak", [(2, 2), (None, 5)])
+    async def test_concurrency_limits_parallel(
+        self, httpx_mock: HTTPXMock, max_concurrency: int | None, expected_peak: int,
+    ) -> None:
+        import httpx
+
+        release = asyncio.Event()
+        in_flight = 0
+        peak = 0
+
+        async def handle(_request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await release.wait()
+            in_flight -= 1
+            return httpx.Response(200, json=_chat_response("ok"))
+
         for _ in range(5):
-            httpx_mock.add_response(json=_chat_response("ok"))
+            httpx_mock.add_callback(handle)
 
         async with LLMClient(
-            base_url="http://test/v1", api_key="sk-test", max_concurrency=2,
+            base_url="http://test/v1", api_key="sk-test", max_concurrency=max_concurrency,
         ) as client:
             tasks = [
                 client.chat("gpt-4o", [{"role": "user", "content": f"msg{i}"}])
                 for i in range(5)
             ]
-            results = await asyncio.gather(*tasks)
+            pending = asyncio.gather(*tasks)
+            # Gather queues all five tasks before the event releases the mock transport.
+            asyncio.get_running_loop().call_soon(release.set)
+            results = await pending
+        assert peak == expected_peak
         assert len(results) == 5
         assert all(r.content == "ok" for r in results)
 

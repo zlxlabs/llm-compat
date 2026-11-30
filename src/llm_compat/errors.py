@@ -5,7 +5,6 @@ import httpx
 from ._trace import CallTrace
 from .refusal import RefusalEvidence
 
-_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 _FATAL_STATUS_CODES: frozenset[int] = frozenset({400, 401, 403, 404})
 
 _TRUNCATION_PATTERNS = ("unterminated string", "unexpected end")
@@ -161,8 +160,6 @@ def classify_error(error: Exception) -> type[LLMError]:
                 return ContentPolicyError
         if code in _FATAL_STATUS_CODES:
             return FatalError
-        if code in _RETRYABLE_STATUS_CODES:
-            return RetryableError
         return RetryableError
 
     if isinstance(error, httpx.NetworkError):
