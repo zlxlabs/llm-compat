@@ -1,21 +1,27 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from contextlib import contextmanager
 from typing import Any, Generator
+from urllib.parse import parse_qs, urlsplit
 
 import zlx_ops_sdk
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class WordIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     word: str
 
 
 class RefusalIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     model: str
     provider: str = ""
     source_project: str = ""
@@ -29,6 +35,7 @@ class RefusalIn(BaseModel):
     finish_reason: str | None = None
     fallback_model: str | None = None
     fallback_chain: list[str] | None = None
+    evidence: dict[str, Any] | None = None
 
 
 def _compute_hash(words: list[str]) -> str:
@@ -36,42 +43,76 @@ def _compute_hash(words: list[str]) -> str:
     return hashlib.sha256(joined.encode()).hexdigest()[:16]
 
 
-def _init_db(conn: sqlite3.Connection) -> None:
-    conn.executescript("""
-        CREATE TABLE IF NOT EXISTS words (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            word TEXT NOT NULL UNIQUE,
-            source TEXT DEFAULT 'manual',
-            added_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-        CREATE TABLE IF NOT EXISTS refusals (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            model TEXT NOT NULL,
-            provider TEXT DEFAULT '',
-            source_project TEXT DEFAULT '',
-            request_id TEXT DEFAULT '',
-            input_preview TEXT DEFAULT '',
-            response_preview TEXT DEFAULT '',
-            message_count INTEGER DEFAULT 0,
-            has_images INTEGER DEFAULT 0,
-            detection_layer TEXT DEFAULT '',
-            http_status INTEGER,
-            finish_reason TEXT,
-            fallback_model TEXT,
-            fallback_chain TEXT,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
-        );
-        CREATE INDEX IF NOT EXISTS idx_refusals_created ON refusals(created_at);
-        CREATE INDEX IF NOT EXISTS idx_refusals_model ON refusals(model);
-    """)
+def _init_db(conn: sqlite3.Connection, db_path: str) -> None:
+    journal_mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+    if journal_mode != "wal":
+        raise RuntimeError(
+            f"Cannot enable WAL for collector database {db_path!r}: "
+            f"SQLite returned journal_mode={journal_mode!r}"
+        )
+    with conn:
+        conn.executescript("""
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS words (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                word TEXT NOT NULL UNIQUE,
+                source TEXT DEFAULT 'manual',
+                added_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE IF NOT EXISTS refusals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model TEXT NOT NULL,
+                provider TEXT DEFAULT '',
+                source_project TEXT DEFAULT '',
+                request_id TEXT DEFAULT '',
+                input_preview TEXT DEFAULT '',
+                response_preview TEXT DEFAULT '',
+                message_count INTEGER DEFAULT 0,
+                has_images INTEGER DEFAULT 0,
+                detection_layer TEXT DEFAULT '',
+                http_status INTEGER,
+                finish_reason TEXT,
+                fallback_model TEXT,
+                fallback_chain TEXT,
+                evidence TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_refusals_created ON refusals(created_at);
+            CREATE INDEX IF NOT EXISTS idx_refusals_model ON refusals(model);
+        """)
+        if not any(row["name"] == "evidence" for row in conn.execute("PRAGMA table_info(refusals)")):
+            conn.execute("ALTER TABLE refusals ADD COLUMN evidence TEXT")
 
 
 def create_app(db_path: str = "collector.db", api_key: str = "") -> FastAPI:
+    """Create the collector app with a file-backed SQLite database.
+
+    Each request opens its own connection, so in-memory databases are not
+    shared across requests and are unsupported.
+    """
+    uri = urlsplit(db_path)
+    if db_path == ":memory:" or (
+        uri.scheme == "file"
+        and (uri.path == ":memory:" or parse_qs(uri.query).get("mode") == ["memory"])
+    ):
+        raise ValueError(
+            "collector uses a separate SQLite connection for each request and requires a "
+            "file-backed SQLite database; use COLLECTOR_DB_PATH=/data/collector.db"
+        )
+
     app = FastAPI(title="llm-compat-collector")
 
-    conn = sqlite3.connect(db_path, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    _init_db(conn)
+    @contextmanager
+    def get_db() -> Generator[sqlite3.Connection, None, None]:
+        conn = sqlite3.connect(db_path, timeout=5.0)
+        try:
+            conn.row_factory = sqlite3.Row
+            yield conn
+        finally:
+            conn.close()
+
+    with get_db() as conn:
+        _init_db(conn, db_path)
 
     def _require_auth(request: Request) -> None:
         if not api_key:
@@ -80,35 +121,33 @@ def create_app(db_path: str = "collector.db", api_key: str = "") -> FastAPI:
         if auth != f"Bearer {api_key}":
             raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
-    @contextmanager
-    def get_db() -> Generator[sqlite3.Connection, None, None]:
-        try:
-            yield conn
-        finally:
-            conn.commit()
-
     @app.post("/refusals", status_code=201, dependencies=[Depends(_require_auth)])
     def report_refusal(body: RefusalIn) -> dict[str, str]:
-        import json as _json
-
-        with get_db() as db:
+        evidence = (
+            json.dumps(body.evidence, ensure_ascii=False, allow_nan=False)
+            if body.evidence is not None else None
+        )
+        # sqlite3 commits on a clean exit and rolls back even if the commit itself fails.
+        with get_db() as db, db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute(
                 "INSERT INTO refusals"
                 " (model, provider, source_project, request_id,"
                 "  input_preview, response_preview, message_count, has_images,"
                 "  detection_layer, http_status, finish_reason,"
-                "  fallback_model, fallback_chain)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "  fallback_model, fallback_chain, evidence)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     body.model, body.provider, body.source_project, body.request_id,
                     body.input_preview, body.response_preview, body.message_count,
                     int(body.has_images),
                     body.detection_layer, body.http_status, body.finish_reason,
                     body.fallback_model,
-                    _json.dumps(body.fallback_chain) if body.fallback_chain else None,
+                    json.dumps(body.fallback_chain) if body.fallback_chain is not None else None,
+                    evidence,
                 ),
             )
-            return {"status": "created"}
+        return {"status": "created"}
 
     @app.get("/words")
     def list_words() -> dict[str, Any]:
@@ -126,16 +165,20 @@ def create_app(db_path: str = "collector.db", api_key: str = "") -> FastAPI:
 
     @app.post("/words", status_code=201, dependencies=[Depends(_require_auth)])
     def add_word(body: WordIn) -> dict[str, str]:
-        with get_db() as db:
+        with get_db() as db, db:
+            db.execute("BEGIN IMMEDIATE")
             try:
                 db.execute("INSERT INTO words (word) VALUES (?)", (body.word,))
-            except sqlite3.IntegrityError:
-                raise HTTPException(status_code=409, detail="Word already exists")
-            return {"status": "created"}
+            except sqlite3.IntegrityError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                    raise
+                raise HTTPException(status_code=409, detail="Word already exists") from exc
+        return {"status": "created"}
 
     @app.get("/stats")
     def get_stats() -> dict[str, Any]:
-        with get_db() as db:
+        with get_db() as db, db:
+            db.execute("BEGIN")
             total = db.execute("SELECT COUNT(*) as c FROM refusals").fetchone()["c"]
             today = db.execute(
                 "SELECT COUNT(*) as c FROM refusals WHERE date(created_at) = date('now')"
@@ -150,19 +193,23 @@ def create_app(db_path: str = "collector.db", api_key: str = "") -> FastAPI:
 
             recent = db.execute(
                 "SELECT model, provider, detection_layer, http_status,"
-                " input_preview, response_preview, fallback_model,"
+                " input_preview, response_preview, fallback_model, evidence,"
                 " created_at as ts"
                 " FROM refusals ORDER BY created_at DESC LIMIT 20"
             ).fetchall()
-            recent_list = [dict(r) for r in recent]
 
-            return {
-                "total_refusals": total,
-                "refusals_today": today,
-                "refusals_by_model": by_model,
-                "word_count": word_count,
-                "recent_refusals": recent_list,
-            }
+        recent_list = [dict(row) for row in recent]
+        for entry in recent_list:
+            if entry["evidence"] is not None:
+                entry["evidence"] = json.loads(entry["evidence"])
+
+        return {
+            "total_refusals": total,
+            "refusals_today": today,
+            "refusals_by_model": by_model,
+            "word_count": word_count,
+            "recent_refusals": recent_list,
+        }
 
     @app.get("/words/hash")
     def get_words_hash() -> dict[str, str]:
@@ -173,7 +220,8 @@ def create_app(db_path: str = "collector.db", api_key: str = "") -> FastAPI:
 
     @app.delete("/words/{word}", status_code=204, dependencies=[Depends(_require_auth)])
     def delete_word(word: str) -> None:
-        with get_db() as db:
+        with get_db() as db, db:
+            db.execute("BEGIN IMMEDIATE")
             cursor = db.execute("DELETE FROM words WHERE word = ?", (word,))
             if cursor.rowcount == 0:
                 raise HTTPException(status_code=404, detail="Word not found")
