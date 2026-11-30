@@ -51,7 +51,8 @@ class TestPlainTextParsing:
         assert get_cached_keywords(URL) == ["词1", "词2", "词3"]
 
     def test_comments_and_empty_lines(self, fetch_outcomes):
-        fetch_outcomes.append(httpx.Response(200, text="# 这是注释\n词1\n\n# 另一个注释\n词2\n  \n词3\n"))
+        text = "# 这是注释\n词1\n\n# 另一个注释\n词2\n  \n词3\n"
+        fetch_outcomes.append(httpx.Response(200, text=text))
         assert get_cached_keywords(URL) == ["词1", "词2", "词3"]
 
     def test_strips_whitespace(self, fetch_outcomes):
