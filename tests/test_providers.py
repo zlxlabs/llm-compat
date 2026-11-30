@@ -1,13 +1,16 @@
 """Tests for llm_compat.providers — provider detection, thinking translation, payload building."""
 from __future__ import annotations
 
+import json
 import logging
 
 import pytest
+from pytest_httpx import HTTPXMock
 
 from llm_compat import providers
 from llm_compat._base import BaseClient
 from llm_compat._compat import validate_config
+from llm_compat.client import LLMClient
 
 _EFFORT_CLAMP_MATRIX: dict[str, dict[str, str | None]] = {
     "deepseek": {
@@ -313,6 +316,29 @@ class TestCustomProviderEfforts:
                 providers._FAMILY_CAPABILITIES.pop(family, None)
             else:
                 providers._FAMILY_CAPABILITIES[family] = previous_caps
+
+    async def test_register_iterator_efforts_reach_strict_request(
+        self, monkeypatch: pytest.MonkeyPatch, httpx_mock: HTTPXMock,
+    ) -> None:
+        monkeypatch.setattr(providers, "_FAMILY_CAPABILITIES", providers._FAMILY_CAPABILITIES.copy())
+        monkeypatch.setattr(providers, "_custom_patterns", None)
+        caps = _complete_custom_caps()
+        caps["efforts"] = iter(["low", "high"])
+        providers.register_provider("vendor-iterator-*", "vendor_iterator", caps=caps)
+        model = "vendor-iterator-v1"
+        httpx_mock.add_response(json={"choices": [{"message": {"content": "answer"}}]})
+
+        async with LLMClient(
+            base_url="https://api.test.com/v1", api_key="sk-test", strict_unknown_models=True,
+        ) as client:
+            await client.chat(model, [{"role": "user", "content": "hello"}], reasoning_effort="high")
+
+        request = httpx_mock.get_request()
+        assert request is not None
+        payload = json.loads(request.content)
+        assert payload["model"] == model
+        assert payload["reasoning_effort"] == "high"
+        assert providers.get_provider_caps("vendor_iterator")["efforts"] == frozenset({"low", "high"})
 
     def test_register_without_caps_only_registers_pattern(self) -> None:
         family = "vendor_pattern_only"

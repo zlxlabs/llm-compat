@@ -71,10 +71,18 @@ def test_unranked_effort_is_rejected(valid_caps: dict[str, Any]) -> None:
 
 
 def test_complete_caps_are_accepted(valid_caps: dict[str, Any]) -> None:
-    validate_family_caps("example", valid_caps)
+    efforts = iter(["low", "high"])
+    valid_caps["efforts"] = efforts
+    normalized = validate_family_caps("example", valid_caps)
+
+    assert normalized is not valid_caps
+    assert valid_caps["efforts"] is efforts
+    assert normalized == {**valid_caps, "efforts": frozenset({"low", "high"})}
+    assert isinstance(normalized["efforts"], frozenset)
 
 
 def test_schema_uses_provider_effort_rank(valid_caps: dict[str, Any]) -> None:
-    valid_caps["efforts"] = {next(iter(providers._EFFORT_RANK))}
+    effort = next(iter(providers._EFFORT_RANK))
+    valid_caps["efforts"] = {effort}
 
-    validate_family_caps("example", valid_caps)
+    assert validate_family_caps("example", valid_caps)["efforts"] == frozenset({effort})

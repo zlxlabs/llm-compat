@@ -5,6 +5,8 @@ from typing import Any
 
 import httpx
 
+from ._messages import _message_text
+
 logger = logging.getLogger(__name__)
 
 
@@ -84,16 +86,7 @@ class CollectorClient:
             logger.warning("collector report failed (%s)", reason)
 
     def extract_preview(self, messages: list[dict[str, Any]]) -> str:
-        parts: list[str] = []
-        for msg in messages:
-            content = msg.get("content", "")
-            if isinstance(content, str):
-                parts.append(content)
-            elif isinstance(content, list):
-                for item in content:
-                    if isinstance(item, dict) and item.get("type") == "text":
-                        parts.append(item.get("text", ""))
-        full = " ".join(parts)
+        full = " ".join(text for msg in messages if (text := _message_text(msg)))
         return full[: self._preview_length]
 
     async def close(self) -> None:

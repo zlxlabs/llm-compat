@@ -115,12 +115,13 @@ class TestExtractPreview:
         assert preview.startswith("这是一段")
 
     def test_extract_multimodal_messages(self):
-        client = CollectorClient(url="http://localhost:8234", preview_length=100)
+        client = CollectorClient(url="http://localhost:8234", preview_length=15)
         messages = [
             {"role": "user", "content": [
                 {"type": "text", "text": "描述这张图"},
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}},
+                {"type": "text", "text": "简明扼要"},
             ]},
+            {"role": "user", "content": "不要提及其他内容"},
         ]
-        preview = client.extract_preview(messages)
-        assert "描述这张图" in preview
+        assert client.extract_preview(messages) == "描述这张图 简明扼要 不要提及"
