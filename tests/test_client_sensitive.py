@@ -106,7 +106,9 @@ class TestSensitivePrescan:
             client._http = httpx.AsyncClient(
                 base_url="https://api.test.com/v1", transport=httpx.MockTransport(handle),
             )
-            image = await client.chat_image(primary, text, image_data=b"\x00\xff", media_type="image/png")
+            image = await client.chat_image(
+                primary, text, image_data=b"\x00\xff", media_type="image/png",
+            )
             assert [json.loads(body)["model"] for body in requests] == [expected_model]
             assert json.loads(requests[0])["messages"] == [{
                 "role": "user",

@@ -320,7 +320,9 @@ class TestCustomProviderEfforts:
     async def test_register_iterator_efforts_reach_strict_request(
         self, monkeypatch: pytest.MonkeyPatch, httpx_mock: HTTPXMock,
     ) -> None:
-        monkeypatch.setattr(providers, "_FAMILY_CAPABILITIES", providers._FAMILY_CAPABILITIES.copy())
+        monkeypatch.setattr(
+            providers, "_FAMILY_CAPABILITIES", providers._FAMILY_CAPABILITIES.copy(),
+        )
         monkeypatch.setattr(providers, "_custom_patterns", None)
         caps = _complete_custom_caps()
         caps["efforts"] = iter(["low", "high"])
@@ -331,14 +333,17 @@ class TestCustomProviderEfforts:
         async with LLMClient(
             base_url="https://api.test.com/v1", api_key="sk-test", strict_unknown_models=True,
         ) as client:
-            await client.chat(model, [{"role": "user", "content": "hello"}], reasoning_effort="high")
+            await client.chat(
+                model, [{"role": "user", "content": "hello"}], reasoning_effort="high",
+            )
 
         request = httpx_mock.get_request()
         assert request is not None
         payload = json.loads(request.content)
         assert payload["model"] == model
         assert payload["reasoning_effort"] == "high"
-        assert providers.get_provider_caps("vendor_iterator")["efforts"] == frozenset({"low", "high"})
+        stored = providers.get_provider_caps("vendor_iterator")
+        assert stored["efforts"] == frozenset({"low", "high"})
 
     def test_register_without_caps_only_registers_pattern(self) -> None:
         family = "vendor_pattern_only"
