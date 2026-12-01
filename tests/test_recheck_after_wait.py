@@ -3,18 +3,18 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
-import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, Literal
 
 import httpx
 import pytest
 
-from llm_compat import LLMClient, RetryableError
+from llm_compat import LLMClient, RetryableError, retry
 from llm_compat._keyword_cache import get_cache_version, get_cached_keywords
 
 _Response = tuple[int, bytes, dict[str, str]]
@@ -108,66 +108,70 @@ def test_late_cold_start_failure_keeps_successful_keywords() -> None:
         assert get_cache_version(url) == 1
 
 
-async def _wait_for(predicate: Callable[[], bool]) -> None:
-    """Let the event loop run until an explicit ordering condition is observed.
-
-    Args:
-        predicate: State check bounded by the caller's asyncio timeout.
-    """
-    while not predicate():
-        await asyncio.sleep(0.001)
-
-
-async def test_retry_expires_waiting_for_semaphore_and_never_posts() -> None:
+async def test_retry_expires_waiting_for_semaphore_and_never_posts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A 429 retry that queues within budget must not post after the slot frees late."""
-    first_arrived, blocker_arrived = Event(), Event()
+    loop = asyncio.get_running_loop()
+    first_arrived, blocker_arrived, slot_waiting = (asyncio.Event() for _ in range(3))
     release_429, release_blocker = Event(), Event()
-    received: list[tuple[str, float]] = []
+    received: list[str] = []
     budget = 1.0
+    now = 100.0
+    watchdog = 20.0
+    # Leave the event loop and HTTP I/O on real time; only retry policy reads this clock.
+    monkeypatch.setattr(retry, "time", SimpleNamespace(monotonic=lambda: now))
 
     def respond(method: str, path: str, payload: dict[str, Any]) -> _Response:
         """Record real POSTs and hold responses until the test releases each gate."""
         assert (method, path) == ("POST", "/chat/completions")
         who = payload["messages"][0]["content"]
-        received.append((who, time.monotonic()))
+        received.append(who)
         if len(received) == 1:
             assert who == "retrying"
-            first_arrived.set()
-            assert release_429.wait(4)
-            return 429, b"", {"Retry-After": "0.05"}
+            loop.call_soon_threadsafe(first_arrived.set)
+            assert release_429.wait(watchdog)
+            return 429, b"", {"Retry-After": "0"}
         if who == "blocker":
-            blocker_arrived.set()
-            assert release_blocker.wait(4)
+            loop.call_soon_threadsafe(blocker_arrived.set)
+            assert release_blocker.wait(watchdog)
         return 200, _OK, {}
 
     with _serve(respond) as base:
         async with LLMClient(
             base, "dummy", max_concurrency=1, max_retries=1, total_timeout=budget,
-        ) as client, asyncio.timeout(5):
-            client._get_http()
+            timeout=httpx.Timeout(watchdog),
+        ) as client, asyncio.timeout(watchdog):
             sem = client._get_semaphore()
             assert sem is not None
+            acquire = sem.acquire
 
-            def has_waiter() -> bool:
-                """Observe a live waiter without replacing the real semaphore."""
-                return any(not waiter.done() for waiter in sem._waiters or ())
+            async def observe_acquire() -> Literal[True]:
+                """Signal a contended acquire while leaving actual queuing to asyncio.
 
-            started = time.monotonic()
+                Returns:
+                    The result of acquiring the real semaphore.
+                """
+                if sem.locked():
+                    # The observer cannot resume until acquire() has enqueued and suspended.
+                    slot_waiting.set()
+                return await acquire()
+
+            monkeypatch.setattr(sem, "acquire", observe_acquire)
             retrying = asyncio.create_task(client.chat("gpt-4o", _messages("retrying")))
             tasks = [retrying]
             try:
-                await _wait_for(first_arrived.is_set)
+                await first_arrived.wait()
                 blocker = asyncio.create_task(client.chat("gpt-4o", _messages("blocker")))
                 tasks.append(blocker)
-                await _wait_for(has_waiter)
+                await slot_waiting.wait()  # The blocker queues behind the first POST.
+                slot_waiting.clear()
                 release_429.set()
-                await _wait_for(blocker_arrived.is_set)
-                await _wait_for(has_waiter)  # This time only the retry can be queued.
-                assert time.monotonic() - started < budget and not retrying.done()
-
-                await asyncio.sleep(max(0.0, received[0][1] + budget + 0.05 - time.monotonic()))
-                assert sem.locked() and has_waiter() and not retrying.done()
-                assert [who for who, _ in received] == ["retrying", "blocker"]
+                await blocker_arrived.wait()
+                await slot_waiting.wait()  # The retry queues while the clock is still frozen.
+                assert sem.locked() and not retrying.done()
+                assert received == ["retrying", "blocker"]
+                now += budget + 1.0
                 release_blocker.set()
                 assert (await blocker).content == "ok"
                 with pytest.raises(RetryableError, match=r"^Total timeout .* exceeded") as error:
@@ -176,7 +180,7 @@ async def test_retry_expires_waiting_for_semaphore_and_never_posts() -> None:
                 cause = error.value.__cause__
                 assert isinstance(cause, httpx.HTTPStatusError)
                 assert cause.response.status_code == 429
-                assert [who for who, _ in received] == ["retrying", "blocker"]
+                assert received == ["retrying", "blocker"]
             finally:
                 release_429.set()
                 release_blocker.set()
