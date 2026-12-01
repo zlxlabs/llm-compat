@@ -68,7 +68,7 @@ async def _sse_server(
                 with suppress(ConnectionResetError, BrokenPipeError):
                     while True:
                         try:
-                            assert await asyncio.wait_for(reader.read(1), timeout=0.1) == b""
+                            assert await asyncio.wait_for(reader.read(1), timeout=0.02) == b""
                             break
                         except asyncio.TimeoutError:  # noqa: UP041 (distinct on Python 3.10)
                             await send(b": ping\n\n")
