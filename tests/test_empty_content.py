@@ -9,6 +9,8 @@ Only strictly empty content is rejected — whitespace is still deliverable.
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 from pytest_httpx import HTTPXMock
 
@@ -102,38 +104,58 @@ class TestAsyncEmptyContent:
             }
         ]
         httpx_mock.add_response(json=payload)
-        async with LLMClient(base_url="http://test/v1", api_key="secret") as client:
-            result = await client.chat("gpt-4o", MESSAGES)
-            assert result.content == ""
-            assert client.stats.success_count == 1
-
-    async def test_chat_json_empty_content_still_json_parse_error(
-        self, httpx_mock: HTTPXMock
-    ) -> None:
-        httpx_mock.add_response(json=_text_response(""))
-        async with LLMClient(base_url="http://test/v1", api_key="secret") as client:
-            with pytest.raises(JSONParseError):
-                await client.chat_json("gpt-4o", MESSAGES)
-            assert client.stats.success_count == 0
-
-    async def test_null_with_fallback_chain_walks_fallback(
-        self, httpx_mock: HTTPXMock
-    ) -> None:
-        httpx_mock.add_response(json=_text_response(None))
-        httpx_mock.add_response(json=_text_response("fallback summary"))
         async with LLMClient(
             base_url="http://test/v1",
             api_key="secret",
             content_fallbacks={"gpt-*": ["gpt-4o-mini"]},
         ) as client:
             result = await client.chat("gpt-4o", MESSAGES)
+            assert result.content == ""
+            assert client.stats.success_count == 1
+            assert client.stats.fallback_count == 0
+
+    async def test_chat_json_empty_content_still_json_parse_error(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_response(json=_text_response(""))
+        async with LLMClient(
+            base_url="http://test/v1",
+            api_key="secret",
+            content_fallbacks={"gpt-*": ["gpt-4o-mini"]},
+        ) as client:
+            with pytest.raises(JSONParseError):
+                await client.chat_json("gpt-4o", MESSAGES)
+            assert client.stats.success_count == 0
+            assert client.stats.fallback_count == 0
+
+    @pytest.mark.parametrize("upstream", [None, ""], ids=["null", "empty-string"])
+    async def test_empty_text_with_fallback_chain_walks_fallback(
+        self, httpx_mock: HTTPXMock, upstream: object
+    ) -> None:
+        httpx_mock.add_response(json=_text_response(upstream))
+        httpx_mock.add_response(json=_text_response("fallback summary"))
+        successes, errors, hooks = _tracked_client_hooks()
+        async with LLMClient(
+            base_url="http://test/v1",
+            api_key="secret",
+            content_fallbacks={"gpt-*": ["gpt-4o-mini"]},
+            **hooks,
+        ) as client:
+            result = await client.chat("gpt-4o", MESSAGES)
             assert result.content == "fallback summary"
+            assert result.model == "gpt-4o-mini"
             assert result.fallback_from == "gpt-4o"
             assert result.trace is not None
             assert result.trace.final_outcome == "success"
             assert client.stats.success_count == 1
+            assert client.stats.error_count == 0
             assert client.stats.fallback_count == 1
-            assert len(httpx_mock.get_requests()) == 2
+            assert [model for model, _ in successes] == ["gpt-4o-mini"]
+            assert errors == []
+        assert [
+            json.loads(request.content)["model"]
+            for request in httpx_mock.get_requests(method="POST")
+        ] == ["gpt-4o", "gpt-4o-mini"]
 
 
 class TestSyncEmptyContent:
@@ -167,3 +189,32 @@ class TestSyncEmptyContent:
             assert client.stats.success_count == 1
             assert len(successes) == 1
             assert errors == []
+
+    @pytest.mark.parametrize("upstream", [None, ""], ids=["null", "empty-string"])
+    def test_empty_text_with_fallback_chain_walks_fallback(
+        self, httpx_mock: HTTPXMock, upstream: object
+    ) -> None:
+        httpx_mock.add_response(json=_text_response(upstream))
+        httpx_mock.add_response(json=_text_response("fallback summary"))
+        successes, errors, hooks = _tracked_client_hooks()
+        with SyncLLMClient(
+            base_url="http://test/v1",
+            api_key="secret",
+            content_fallbacks={"gpt-*": ["gpt-4o-mini"]},
+            **hooks,
+        ) as client:
+            result = client.chat("gpt-4o", MESSAGES)
+            assert result.content == "fallback summary"
+            assert result.model == "gpt-4o-mini"
+            assert result.fallback_from == "gpt-4o"
+            assert result.trace is not None
+            assert result.trace.final_outcome == "success"
+            assert client.stats.success_count == 1
+            assert client.stats.error_count == 0
+            assert client.stats.fallback_count == 1
+            assert [model for model, _ in successes] == ["gpt-4o-mini"]
+            assert errors == []
+        assert [
+            json.loads(request.content)["model"]
+            for request in httpx_mock.get_requests(method="POST")
+        ] == ["gpt-4o", "gpt-4o-mini"]

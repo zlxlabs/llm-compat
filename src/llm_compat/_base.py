@@ -829,15 +829,33 @@ class BaseClient:
                             model=current_model,
                             provider=current_provider,
                         )
+                        choices = response.data.get("choices")
+                        choice = choices[0] if isinstance(choices, list) and choices else {}
+                        if not isinstance(choice, dict):
+                            choice = {}
+                        message = choice.get("message")
+                        # Give empty text the existing malformed-response fallback path.
+                        if (
+                            has_fallback
+                            and not evidence.is_refusal
+                            and parse_candidate is None
+                            and choice.get("finish_reason") == "stop"
+                            and isinstance(message, dict)
+                            and message.get("content") == ""
+                            and not self._has_tool_calls(response.data)
+                        ):
+                            evidence = RefusalEvidence(
+                                is_refusal=True,
+                                layer="malformed",
+                                signal="content_empty",
+                                content_length=0,
+                                finish_reason="stop",
+                            )
                         response_is_refusal = evidence.is_refusal and (
                             evidence.layer == "structured_signal" or has_fallback
                         )
                         if response_is_refusal:
                             _log_refusal(evidence, model=current_model)
-                        choices = response.data.get("choices")
-                        choice = choices[0] if isinstance(choices, list) and choices else {}
-                        if not isinstance(choice, dict):
-                            choice = {}
                         trace.add_model_attempt(
                             model=current_model,
                             provider=current_provider,
@@ -857,7 +875,6 @@ class BaseClient:
                         )
                         if response_is_refusal:
                             inner.close()
-                            message = choice.get("message", {}) if isinstance(choice, dict) else {}
                             last_content = (
                                 message.get("content", "")
                                 if isinstance(message, dict)

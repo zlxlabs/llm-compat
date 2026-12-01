@@ -9,6 +9,8 @@ fallback chain (control case).
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 from pytest_httpx import HTTPXMock
 
@@ -65,9 +67,10 @@ class TestAccessBlockClassification:
             assert exc_info.value.trace.final_outcome == "permission_denied"
             assert client.stats.success_count == 0
             assert client.stats.fallback_count == 0
-        requests = httpx_mock.get_requests()
-        assert len(requests) == 1
-        assert "gpt-4o" not in requests[0].url.path
+        assert [
+            json.loads(request.content)["model"]
+            for request in httpx_mock.get_requests(method="POST")
+        ] == ["deepseek-v4"]
 
     def test_403_ip_allowlist_raises_without_fallback_sync(
         self, httpx_mock: HTTPXMock
@@ -83,7 +86,10 @@ class TestAccessBlockClassification:
                 client.chat("deepseek-v4", MESSAGES)
             assert exc_info.value.error_kind == "permission_denied"
             assert client.stats.fallback_count == 0
-        assert len(httpx_mock.get_requests()) == 1
+        assert [
+            json.loads(request.content)["model"]
+            for request in httpx_mock.get_requests(method="POST")
+        ] == ["deepseek-v4"]
 
     async def test_403_with_content_policy_signal_still_falls_back(
         self, httpx_mock: HTTPXMock
@@ -103,4 +109,7 @@ class TestAccessBlockClassification:
             assert result.content == "fallback answer"
             assert result.fallback_from == "deepseek-v4"
             assert client.stats.success_count == 1
-            assert len(httpx_mock.get_requests()) == 2
+        assert [
+            json.loads(request.content)["model"]
+            for request in httpx_mock.get_requests(method="POST")
+        ] == ["deepseek-v4", "gpt-4o"]
