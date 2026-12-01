@@ -409,6 +409,22 @@ class BaseClient:
         )
 
     @staticmethod
+    def _has_tool_calls(data: dict[str, Any] | None) -> bool:
+        if not isinstance(data, dict):
+            return False
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return False
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            return False
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            return False
+        tool_calls = message.get("tool_calls")
+        return isinstance(tool_calls, list) and len(tool_calls) > 0
+
+    @staticmethod
     def _has_vision_content(messages: list[dict[str, Any]]) -> bool:
         for msg in messages:
             content = msg.get("content")
@@ -881,6 +897,17 @@ class BaseClient:
                         request = inner.send(response)
                     except StopIteration as si:
                         result: ChatResult = si.value
+                        if (
+                            parse_candidate is None
+                            and result.content == ""
+                            and not self._has_tool_calls(response.data)
+                        ):
+                            raise LLMCallError(
+                                f"Model {result.model} returned no deliverable text "
+                                f"(finish_reason={result.finish_reason!r}); "
+                                "refusing to record success",
+                                error_kind="malformed_response",
+                            ) from None
                         if attempted or prescan_skipped:
                             result.fallback_from = model
                             result.fallback_chain = attempted

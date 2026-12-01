@@ -18,7 +18,6 @@ _CONTENT_POLICY_BODY_KEYWORDS: tuple[str, ...] = (
     "sensitive_words",
     "sensitive",
     "moderation",
-    "blocked",
 )
 
 

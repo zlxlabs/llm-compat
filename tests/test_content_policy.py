@@ -65,9 +65,11 @@ class TestClassifyContentPolicy:
         err = _make_http_error(400, '{"error": {"message": "moderation flag"}}')
         assert classify_error(err) == ContentPolicyError
 
-    def test_400_with_blocked_keyword(self):
+    def test_400_with_only_blocked_word_is_fatal(self):
+        # #71 F07: "blocked" alone is a generic access word, not an explicit
+        # content-policy signal, so it must not trigger content fallback.
         err = _make_http_error(400, '{"error": {"message": "request blocked"}}')
-        assert classify_error(err) == ContentPolicyError
+        assert classify_error(err) == FatalError
 
     def test_400_without_policy_keyword_is_fatal(self):
         err = _make_http_error(400, '{"error": {"message": "invalid request format"}}')
