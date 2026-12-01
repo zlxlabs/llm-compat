@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Literal
 
 import httpx
@@ -54,20 +54,25 @@ async def _sse_server(
                 await send(b"data: [DONE]\n\n")
             if tail == "heartbeat":
                 # Do not terminate the HTTP body; only the client can end this exchange.
-                async with asyncio.TaskGroup() as tasks:
-                    peer_read = tasks.create_task(reader.read())
-                    pings = 0
-                    while not (await asyncio.wait({peer_read}, timeout=0.02))[0]:
-                        await send(b": ping\n\n")
-                        pings += 1
-                    assert peer_read.result() == b""
-                    assert pings >= 2
+                pings = 0
+                # A ping racing with client closure can turn TCP EOF into a reset.
+                with suppress(ConnectionResetError, BrokenPipeError):
+                    while True:
+                        try:
+                            async with asyncio.timeout(0.02):
+                                assert await reader.read(1) == b""
+                            break
+                        except TimeoutError:
+                            await send(b": ping\n\n")
+                            pings += 1
+                assert pings >= 2
             else:
                 assert await reader.read() == b""
             disconnected.set()
         finally:
             writer.close()
-            await writer.wait_closed()
+            with suppress(ConnectionResetError, BrokenPipeError):
+                await writer.wait_closed()
 
     async with asyncio.TaskGroup() as handlers:
         server = await asyncio.start_server(
@@ -77,28 +82,32 @@ async def _sse_server(
             yield server.sockets[0].getsockname()[1], disconnected
 
 
-@pytest.mark.parametrize("use_total_budget", [False, True], ids=["default-grace", "remaining-budget"])
+@pytest.mark.parametrize(
+    "use_total_budget", [False, True], ids=["default-grace", "remaining-budget"],
+)
 async def test_post_terminal_heartbeats_cannot_extend_deadline(
     use_total_budget: bool, caplog: pytest.LogCaptureFixture,
 ) -> None:
     options = {"total_timeout": 0.8} if use_total_budget else {}
     # Spend 450 ms before the terminal event: restarting the 800 ms budget at
     # finish_reason would trip the 1.1 s watchdog, even with the 1 s grace cap.
-    async with _sse_server(
-        "heartbeat", terminal_delay=0.45 if use_total_budget else 0.0,
-    ) as (port, disconnected):
-        async with LLMClient(
+    async with (
+        _sse_server(
+            "heartbeat", terminal_delay=0.45 if use_total_budget else 0.0,
+        ) as (port, disconnected),
+        LLMClient(
             base_url=f"http://127.0.0.1:{port}/v1",
             api_key="sk-test",
             timeout=httpx.Timeout(0.65),
             **options,
-        ) as client:
-            stream = client.chat_stream("gpt-4o", [{"role": "user", "content": "hi"}])
-            async with asyncio.timeout(1.1 if use_total_budget else 2.5):
-                assert [chunk async for chunk in stream] == ["complete"]
-            assert stream.finish_reason == "stop"
-            # Observe TCP closure while the HTTP client and ChatStream are still held.
-            await asyncio.wait_for(disconnected.wait(), timeout=1.0)
+        ) as client,
+    ):
+        stream = client.chat_stream("gpt-4o", [{"role": "user", "content": "hi"}])
+        async with asyncio.timeout(1.1 if use_total_budget else 2.5):
+            assert [chunk async for chunk in stream] == ["complete"]
+        assert stream.finish_reason == "stop"
+        # Observe TCP closure while the HTTP client and ChatStream are still held.
+        await asyncio.wait_for(disconnected.wait(), timeout=1.0)
 
     assert caplog.record_tuples.count(("llm_compat.client", logging.WARNING, _DEADLINE_LOG)) == 1
 
@@ -108,21 +117,23 @@ async def test_stream_terminal_controls_over_http(
     tail: _Tail, caplog: pytest.LogCaptureFixture,
 ) -> None:
     options = {"total_timeout": 0.05} if tail == "silence" else {}
-    async with _sse_server(tail) as (port, _):
-        async with LLMClient(
+    async with (
+        _sse_server(tail) as (port, _),
+        LLMClient(
             base_url=f"http://127.0.0.1:{port}/v1",
             api_key="sk-test",
             timeout=httpx.Timeout(0.2),
             **options,
-        ) as client:
-            stream = client.chat_stream("gpt-4o", [{"role": "user", "content": "hi"}])
-            async with asyncio.timeout(2.5):
-                assert await anext(stream) == "complete"
-                if tail == "silence":
-                    with pytest.raises(httpx.ReadTimeout):
-                        await anext(stream)
-                    assert stream.finish_reason is None
-                else:
-                    assert [chunk async for chunk in stream] == []
-                    assert stream.finish_reason == "stop"
+        ) as client,
+    ):
+        stream = client.chat_stream("gpt-4o", [{"role": "user", "content": "hi"}])
+        async with asyncio.timeout(2.5):
+            assert await anext(stream) == "complete"
+            if tail == "silence":
+                with pytest.raises(httpx.ReadTimeout):
+                    await anext(stream)
+                assert stream.finish_reason is None
+            else:
+                assert [chunk async for chunk in stream] == []
+                assert stream.finish_reason == "stop"
     assert _DEADLINE_LOG not in caplog.messages
