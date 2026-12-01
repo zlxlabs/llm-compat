@@ -118,10 +118,15 @@ class TestClassifyError:
     @pytest.mark.parametrize("code", range(100, 600))
     @pytest.mark.parametrize("policy_body", [False, True])
     def test_http_status_classification_is_unchanged(self, code: int, policy_body: bool) -> None:
+        # #71 F07: "blocked" alone is generic access wording, not a content
+        # signal, so the policy fixture uses an explicit content-policy marker.
         exc = httpx.HTTPStatusError(
             str(code),
             request=httpx.Request("POST", "http://x"),
-            response=httpx.Response(code, text="blocked" if policy_body else "ordinary error"),
+            response=httpx.Response(
+                code,
+                text="content_policy_violation" if policy_body else "ordinary error",
+            ),
         )
         expected: type[LLMError] = RetryableError
         if policy_body and code in {400, 403, 451, 500}:

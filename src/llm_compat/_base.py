@@ -409,6 +409,22 @@ class BaseClient:
         )
 
     @staticmethod
+    def _has_tool_calls(data: dict[str, Any] | None) -> bool:
+        if not isinstance(data, dict):
+            return False
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return False
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            return False
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            return False
+        tool_calls = message.get("tool_calls")
+        return isinstance(tool_calls, list) and len(tool_calls) > 0
+
+    @staticmethod
     def _has_vision_content(messages: list[dict[str, Any]]) -> bool:
         for msg in messages:
             content = msg.get("content")
@@ -813,15 +829,33 @@ class BaseClient:
                             model=current_model,
                             provider=current_provider,
                         )
+                        choices = response.data.get("choices")
+                        choice = choices[0] if isinstance(choices, list) and choices else {}
+                        if not isinstance(choice, dict):
+                            choice = {}
+                        message = choice.get("message")
+                        # Give empty text the existing malformed-response fallback path.
+                        if (
+                            has_fallback
+                            and not evidence.is_refusal
+                            and parse_candidate is None
+                            and choice.get("finish_reason") == "stop"
+                            and isinstance(message, dict)
+                            and message.get("content") == ""
+                            and not self._has_tool_calls(response.data)
+                        ):
+                            evidence = RefusalEvidence(
+                                is_refusal=True,
+                                layer="malformed",
+                                signal="content_empty",
+                                content_length=0,
+                                finish_reason="stop",
+                            )
                         response_is_refusal = evidence.is_refusal and (
                             evidence.layer == "structured_signal" or has_fallback
                         )
                         if response_is_refusal:
                             _log_refusal(evidence, model=current_model)
-                        choices = response.data.get("choices")
-                        choice = choices[0] if isinstance(choices, list) and choices else {}
-                        if not isinstance(choice, dict):
-                            choice = {}
                         trace.add_model_attempt(
                             model=current_model,
                             provider=current_provider,
@@ -841,7 +875,6 @@ class BaseClient:
                         )
                         if response_is_refusal:
                             inner.close()
-                            message = choice.get("message", {}) if isinstance(choice, dict) else {}
                             last_content = (
                                 message.get("content", "")
                                 if isinstance(message, dict)
@@ -881,6 +914,17 @@ class BaseClient:
                         request = inner.send(response)
                     except StopIteration as si:
                         result: ChatResult = si.value
+                        if (
+                            parse_candidate is None
+                            and result.content == ""
+                            and not self._has_tool_calls(response.data)
+                        ):
+                            raise LLMCallError(
+                                f"Model {result.model} returned no deliverable text "
+                                f"(finish_reason={result.finish_reason!r}); "
+                                "refusing to record success",
+                                error_kind="malformed_response",
+                            ) from None
                         if attempted or prescan_skipped:
                             result.fallback_from = model
                             result.fallback_chain = attempted
