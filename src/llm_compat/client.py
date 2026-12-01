@@ -57,6 +57,7 @@ async def _iterate_sse_stream(
                 if remaining <= 0:
                     break
                 # Limit the read, not the caller's code between yielded chunks.
+                # pyproject.toml declares requires-python = ">=3.11", so stdlib asyncio.timeout is guaranteed.
                 tail_timeout = asyncio.timeout(remaining)
                 try:
                     async with tail_timeout:
