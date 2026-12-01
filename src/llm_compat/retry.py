@@ -36,9 +36,10 @@ def _get_retry_after(exc: Exception) -> float | None:
     return None
 
 
-def _check_retry_deadline(exc: Exception, elapsed: float, total_timeout: float) -> None:
+def _check_retry_deadline(exc: Exception | None, elapsed: float, total_timeout: float) -> None:
     if elapsed >= total_timeout:
-        raise RetryableError(f"Total timeout ({total_timeout}s) exceeded: {exc}") from exc
+        detail = f": {exc}" if exc is not None else ""
+        raise RetryableError(f"Total timeout ({total_timeout}s) exceeded{detail}") from exc
 
 
 def _retry_delay(
@@ -75,12 +76,61 @@ async def async_retry_call(
     max_delay: float = 60.0,
     total_timeout: float = 300.0,
 ) -> T:
+    async def call(_check_deadline: Callable[[], None]) -> T:
+        """Run a public retry callback without a request-layer deadline check.
+
+        Returns:
+            The callback result.
+        """
+        return await fn()
+
+    return await _async_retry_call(
+        call, max_retries=max_retries, base_delay=base_delay,
+        max_delay=max_delay, total_timeout=total_timeout,
+    )
+
+
+async def _async_retry_call(
+    fn: Callable[[Callable[[], None]], Awaitable[T]],
+    *,
+    max_retries: int,
+    base_delay: float,
+    max_delay: float,
+    total_timeout: float,
+) -> T:
+    """Run an async callback with a check for the shared retry deadline.
+
+    Args:
+        fn: Callback receiving a deadline check for use after waiting.
+        max_retries: Maximum retries after the first attempt.
+        base_delay: Initial exponential backoff in seconds.
+        max_delay: Maximum exponential backoff before jitter, in seconds.
+        total_timeout: Retry budget in seconds.
+
+    Returns:
+        The callback result.
+    """
     start = time.monotonic()
+    last_error: Exception | None = None
+    expired_in_request = False
+
+    def check_deadline() -> None:
+        """Raise if a waiting request has exhausted this call's retry budget.
+
+        Raises:
+            RetryableError: The shared retry deadline has expired.
+        """
+        nonlocal expired_in_request
+        elapsed = time.monotonic() - start
+        expired_in_request = elapsed >= total_timeout
+        _check_retry_deadline(last_error, elapsed, total_timeout)
 
     for attempt in range(max_retries + 1):
         try:
-            return await fn()
+            return await fn(check_deadline)
         except Exception as exc:
+            if expired_in_request:
+                raise
             delay = _retry_delay(
                 exc, attempt, max_retries=max_retries, base_delay=base_delay,
                 max_delay=max_delay, jitter=0.5 + random.random(),
@@ -95,6 +145,7 @@ async def async_retry_call(
             )
             await asyncio.sleep(delay)
             _check_retry_deadline(exc, time.monotonic() - start, total_timeout)
+            last_error = exc
 
     raise RetryableError("Unexpected retry loop exit")
 
