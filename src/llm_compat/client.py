@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from typing import Any, TypeVar, cast
@@ -56,16 +57,32 @@ async def _iterate_sse_stream(
                 if tail_budget <= 0:
                     break
                 # Limit the read, not the caller's code between yielded chunks.
-                # Keep the read task to distinguish deadline cancellation from a read error.
                 wait_start = time.monotonic()
-                read = asyncio.ensure_future(anext(lines, None))
                 try:
-                    line = await asyncio.wait_for(read, timeout=tail_budget)
-                except asyncio.TimeoutError:  # noqa: UP041 (distinct on Python 3.10)
-                    if not read.cancelled():
-                        raise
-                    break
-                tail_budget -= max(0.0, time.monotonic() - wait_start)
+                    # Keep the legacy path explicitly gated for the compatibility check.
+                    if sys.version_info >= (3, 11):  # noqa: UP036
+                        # Read in place: wait_for can swallow external cancellation
+                        # when its child task completes at the same time (CPython #86296).
+                        tail_timeout = asyncio.timeout(tail_budget)
+                        try:
+                            async with tail_timeout:
+                                line = await anext(lines, None)
+                        except TimeoutError:
+                            if not tail_timeout.expired():
+                                raise
+                            break
+                    else:
+                        # Keep the read task to distinguish deadline cancellation
+                        # from a read error.
+                        read = asyncio.ensure_future(anext(lines, None))
+                        try:
+                            line = await asyncio.wait_for(read, timeout=tail_budget)
+                        except asyncio.TimeoutError:  # noqa: UP041 (distinct on Python 3.10)
+                            if not read.cancelled():
+                                raise
+                            break
+                finally:
+                    tail_budget -= max(0.0, time.monotonic() - wait_start)
             if line is None:
                 return
             if not line.startswith("data: "):

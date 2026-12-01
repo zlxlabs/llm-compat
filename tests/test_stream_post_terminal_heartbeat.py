@@ -12,7 +12,7 @@ import pytest
 
 from llm_compat import ChatStream, LLMClient
 
-_Tail = Literal["heartbeat", "done", "eof", "silence", "buffered"]
+_Tail = Literal["heartbeat", "done", "eof", "silence", "buffered", "cancel-race"]
 _DEADLINE_LOG = "SSE stream post-terminal deadline exceeded; closing response"
 
 
@@ -40,14 +40,18 @@ async def _sse_server(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                 b"Transfer-Encoding: chunked\r\n\r\n"
             )
-            if tail == "buffered":
-                await send(
+            if tail in ("buffered", "cancel-race"):
+                body = (
                     b'data: {"choices":[{"delta":{"content":"first"},'
                     b'"finish_reason":"length"}]}\n\n'
                     b'data: {"choices":[{"delta":{"content":"second"},"finish_reason":null}]}\n\n'
-                    b'data: {"choices":[{"finish_reason":"content_filter"}]}\n\n'
-                    b"data: [DONE]\n\n"
                 )
+                if tail == "buffered":
+                    body += (
+                        b'data: {"choices":[{"finish_reason":"content_filter"}]}\n\n'
+                        b"data: [DONE]\n\n"
+                    )
+                await send(body)
             else:
                 await send(b'data: {"choices":[{"delta":{"content":"complete"}}]}\n\n')
                 if tail != "silence":
@@ -159,6 +163,34 @@ async def test_slow_consumer_keeps_buffered_post_terminal_content(
         await asyncio.wait_for(disconnected.wait(), timeout=1.0)
 
     assert _DEADLINE_LOG not in caplog.messages
+
+
+async def test_post_terminal_cancel_racing_buffered_read_propagates() -> None:
+    async with (
+        _sse_server("cancel-race") as (port, disconnected),
+        LLMClient(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            api_key="sk-test",
+            timeout=httpx.Timeout(2.0),
+        ) as client,
+    ):
+        stream = client.chat_stream("gpt-4o", [{"role": "user", "content": "hi"}])
+        assert await anext(stream) == "first"
+        assert stream.finish_reason == "length"
+
+        async def collect() -> list[str]:
+            return [chunk async for chunk in stream]
+
+        consumer = asyncio.create_task(collect())
+        # Let the old wait_for implementation's buffered read finish in its
+        # child task, then cancel before the consumer can resume on Python 3.11.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+        # The client and stream are still held: cancellation must close the socket.
+        await asyncio.wait_for(disconnected.wait(), timeout=1.0)
 
 
 @pytest.mark.parametrize("tail", ["done", "eof", "silence"])
