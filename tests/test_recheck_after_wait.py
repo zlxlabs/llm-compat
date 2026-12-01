@@ -48,7 +48,8 @@ def _serve(respond: Callable[[str, str, dict[str, Any]], _Response]) -> Iterator
             self.end_headers()
             self.wfile.write(body)
 
-        do_GET = do_POST = handle_request
+        # BaseHTTPRequestHandler dispatches these exact names from the HTTP method.
+        do_GET = do_POST = handle_request  # noqa: N815
 
         def log_message(self, format: str, *args: Any) -> None:
             """Suppress the HTTP server's access logs during the tests."""
