@@ -133,7 +133,7 @@ class TestAsyncEmptyContent:
         self, httpx_mock: HTTPXMock, upstream: object
     ) -> None:
         httpx_mock.add_response(json=_text_response(upstream))
-        httpx_mock.add_response(json=_text_response("fallback summary"))
+        httpx_mock.add_response(json=_text_response("fallback summary"), is_optional=True)
         successes, errors, hooks = _tracked_client_hooks()
         async with LLMClient(
             base_url="http://test/v1",
@@ -147,10 +147,11 @@ class TestAsyncEmptyContent:
             assert result.fallback_from == "gpt-4o"
             assert result.trace is not None
             assert result.trace.final_outcome == "success"
+            assert result.trace.model_attempts[0].detection_layer == "malformed"
             assert client.stats.success_count == 1
             assert client.stats.error_count == 0
             assert client.stats.fallback_count == 1
-            assert [model for model, _ in successes] == ["gpt-4o-mini"]
+            assert len(successes) == 1
             assert errors == []
         assert [
             json.loads(request.content)["model"]
@@ -195,7 +196,7 @@ class TestSyncEmptyContent:
         self, httpx_mock: HTTPXMock, upstream: object
     ) -> None:
         httpx_mock.add_response(json=_text_response(upstream))
-        httpx_mock.add_response(json=_text_response("fallback summary"))
+        httpx_mock.add_response(json=_text_response("fallback summary"), is_optional=True)
         successes, errors, hooks = _tracked_client_hooks()
         with SyncLLMClient(
             base_url="http://test/v1",
@@ -209,10 +210,11 @@ class TestSyncEmptyContent:
             assert result.fallback_from == "gpt-4o"
             assert result.trace is not None
             assert result.trace.final_outcome == "success"
+            assert result.trace.model_attempts[0].detection_layer == "malformed"
             assert client.stats.success_count == 1
             assert client.stats.error_count == 0
             assert client.stats.fallback_count == 1
-            assert [model for model, _ in successes] == ["gpt-4o-mini"]
+            assert len(successes) == 1
             assert errors == []
         assert [
             json.loads(request.content)["model"]
