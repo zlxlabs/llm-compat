@@ -66,13 +66,17 @@ async def _sse_server(
                 pings = 0
                 # A ping racing with client closure can turn TCP EOF into a reset.
                 with suppress(ConnectionResetError, BrokenPipeError):
+                    # 0.02s 为服务端发送 : ping 保活注释的间隔（远短于客户端读超时）；
+                    # 客户端断开后 reader.read(1) 返回 EOF(b"") 退出并触发外层 disconnected。
                     while True:
                         try:
-                            assert await asyncio.wait_for(reader.read(1), timeout=0.02) == b""
-                            break
+                            peer_byte = await asyncio.wait_for(reader.read(1), timeout=0.02)
                         except asyncio.TimeoutError:  # noqa: UP041 (distinct on Python 3.10)
                             await send(b": ping\n\n")
                             pings += 1
+                            continue
+                        assert peer_byte == b""
+                        break
                 assert pings >= 2
             else:
                 assert await reader.read() == b""
