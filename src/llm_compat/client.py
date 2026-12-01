@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from typing import Any, TypeVar, cast
 
 import httpx
@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 from ._base import BaseClient, _CallSideEffects, _ChatRequest, _ChatResponse
 from .errors import IncompleteStreamError
-from .retry import async_retry_call
+from .retry import _async_retry_call
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +22,7 @@ T = TypeVar("T", bound=BaseModel)
 class _StreamState:
     """SSE 循环向公开流对象回写终态的小状态盒。
 
-    生成器帧只允许捕获 http/payload/state，不得捕获 ChatStream 本身：
+    生成器帧只允许捕获 get_http/payload/state，不得捕获 ChatStream 本身：
     ChatStream 持有生成器、生成器帧再捕获 self 会形成引用环，调用方
     break 丢弃引用后流无法按引用计数终结，连接释放被推迟到循环垃圾
     回收，占满默认连接池后同一客户端后续请求 PoolTimeout（review R1-C P1）。
@@ -35,11 +35,11 @@ class _StreamState:
 
 
 async def _iterate_sse_stream(
-    http: httpx.AsyncClient,
+    get_http: Callable[[], httpx.AsyncClient],
     payload: dict[str, Any],
     state: _StreamState,
 ) -> AsyncGenerator[str, None]:
-    async with http.stream(
+    async with get_http().stream(
         "POST", "/chat/completions", json=payload
     ) as response:
         response.raise_for_status()
@@ -68,13 +68,39 @@ async def _iterate_sse_stream(
 
 class ChatStream(AsyncIterator[str]):
     def __init__(self, http: httpx.AsyncClient, payload: dict[str, Any]) -> None:
-        self._http = http
-        self._payload = payload
+        self._initialize(lambda: http, payload)
+
+    @classmethod
+    def _from_http_factory(
+        cls, get_http: Callable[[], httpx.AsyncClient], payload: dict[str, Any],
+    ) -> ChatStream:
+        """Create a stream that resolves its HTTP client when first consumed.
+
+        Args:
+            get_http: Function that returns the current HTTP client.
+            payload: Request body for the stream.
+
+        Returns:
+            The unstarted stream.
+        """
+        stream = cls.__new__(cls)
+        stream._initialize(get_http, payload)
+        return stream
+
+    def _initialize(
+        self, get_http: Callable[[], httpx.AsyncClient], payload: dict[str, Any],
+    ) -> None:
+        """Initialize the iterator for both direct and deferred construction.
+
+        Args:
+            get_http: Function that supplies the HTTP client on first iteration.
+            payload: Request body for the stream.
+        """
         self._state = _StreamState()
         self._finished = False
         # 生成器不捕获 self：调用方丢弃引用后，流对象与生成器按引用计数
         # 立即终结，连接随之释放（与裸 async generator 行为一致）。
-        self._iterator = _iterate_sse_stream(http, payload, self._state)
+        self._iterator = _iterate_sse_stream(get_http, payload, self._state)
 
     @property
     def finish_reason(self) -> str | None:
@@ -136,12 +162,6 @@ class LLMClient(BaseClient):
 
     async def _request(self, payload: dict[str, Any]) -> dict[str, Any]:
         http = self._get_http()
-        sem = self._get_semaphore()
-        if sem is not None:
-            async with sem:
-                response = await http.post("/chat/completions", json=payload)
-                response.raise_for_status()
-                return cast(dict[str, Any], response.json())
         response = await http.post("/chat/completions", json=payload)
         response.raise_for_status()
         return cast(dict[str, Any], response.json())
@@ -162,10 +182,23 @@ class LLMClient(BaseClient):
         start = time.monotonic()
         timeout = remaining_timeout if remaining_timeout is not None else self._total_timeout
 
-        async def _call() -> dict[str, Any]:
+        async def _call(check_deadline: Callable[[], None]) -> dict[str, Any]:
+            """Send one attempt, rechecking its budget after waiting for a slot.
+
+            Args:
+                check_deadline: Retry-layer check for the current call's deadline.
+
+            Returns:
+                The decoded response body.
+            """
+            sem = self._get_semaphore()
+            if sem is not None:
+                async with sem:
+                    check_deadline()
+                    return await self._request(payload)
             return await self._request(payload)
 
-        data = await async_retry_call(
+        data = await _async_retry_call(
             _call,
             max_retries=self._max_retries,
             base_delay=self._base_delay,
@@ -305,7 +338,7 @@ class LLMClient(BaseClient):
         payload = self._build_payload(model, messages, reasoning_effort, stream=True, **extra)
         self._log_single_chat(payload, request_id, messages)
 
-        return ChatStream(self._get_http(), payload)
+        return ChatStream._from_http_factory(self._get_http, payload)
 
     async def chat_image(
         self,

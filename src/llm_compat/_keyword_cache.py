@@ -10,6 +10,7 @@ logger = logging.getLogger(__name__)
 
 _keyword_cache: dict[str, list[str]] = {}
 _cache_version: dict[str, int] = {}
+_cache_lock = threading.Lock()
 _polling_urls: set[str] = set()
 _poll_thread_started = False
 _POLL_INTERVAL = 300.0
@@ -42,8 +43,9 @@ def _fetch_words_from_url(url: str) -> list[str] | None:
 def _refresh_url(url: str) -> None:
     words = _fetch_words_from_url(url)
     if words is not None:
-        _keyword_cache[url] = words
-        _cache_version[url] = _cache_version.get(url, 0) + 1
+        with _cache_lock:
+            _keyword_cache[url] = words
+            _cache_version[url] = _cache_version.get(url, 0) + 1
 
 
 def _poll_loop() -> None:
@@ -62,16 +64,22 @@ def _ensure_polling() -> None:
 
 
 def get_cache_version(url: str) -> int:
-    return _cache_version.get(url, 0)
+    with _cache_lock:
+        return _cache_version.get(url, 0)
 
 
 def get_cached_keywords(url: str) -> list[str]:
-    if url not in _keyword_cache:
+    with _cache_lock:
+        cached = _keyword_cache.get(url)
+    if cached is None:
         words = _fetch_words_from_url(url)
-        _keyword_cache[url] = words if words is not None else []
-        if words is not None:
-            _cache_version[url] = _cache_version.get(url, 0) + 1
+        with _cache_lock:
+            if words is None:
+                cached = _keyword_cache.setdefault(url, [])
+            else:
+                cached = _keyword_cache[url] = words
+                _cache_version[url] = _cache_version.get(url, 0) + 1
 
     _polling_urls.add(url)
     _ensure_polling()
-    return list(_keyword_cache.get(url, []))
+    return list(cached)
