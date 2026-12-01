@@ -10,7 +10,7 @@ from typing import Literal
 import httpx
 import pytest
 
-from llm_compat import LLMClient
+from llm_compat import ChatStream, LLMClient
 
 _Tail = Literal["heartbeat", "done", "eof", "silence"]
 _DEADLINE_LOG = "SSE stream post-terminal deadline exceeded; closing response"
@@ -59,10 +59,9 @@ async def _sse_server(
                 with suppress(ConnectionResetError, BrokenPipeError):
                     while True:
                         try:
-                            async with asyncio.timeout(0.02):
-                                assert await reader.read(1) == b""
+                            assert await asyncio.wait_for(reader.read(1), timeout=0.02) == b""
                             break
-                        except TimeoutError:
+                        except asyncio.TimeoutError:
                             await send(b": ping\n\n")
                             pings += 1
                 assert pings >= 2
@@ -74,12 +73,20 @@ async def _sse_server(
             with suppress(ConnectionResetError, BrokenPipeError):
                 await writer.wait_closed()
 
-    async with asyncio.TaskGroup() as handlers:
-        server = await asyncio.start_server(
-            lambda reader, writer: handlers.create_task(handle(reader, writer)), "127.0.0.1", 0,
-        )
+    handlers: list[asyncio.Task[None]] = []
+    server = await asyncio.start_server(
+        lambda reader, writer: handlers.append(asyncio.create_task(handle(reader, writer))),
+        "127.0.0.1", 0,
+    )
+    try:
         async with server:
             yield server.sockets[0].getsockname()[1], disconnected
+        await asyncio.gather(*handlers)
+    finally:
+        for handler in handlers:
+            if not handler.done():
+                handler.cancel()
+        await asyncio.gather(*handlers, return_exceptions=True)
 
 
 @pytest.mark.parametrize(
@@ -103,8 +110,12 @@ async def test_post_terminal_heartbeats_cannot_extend_deadline(
         ) as client,
     ):
         stream = client.chat_stream("gpt-4o", [{"role": "user", "content": "hi"}])
-        async with asyncio.timeout(1.1 if use_total_budget else 2.5):
-            assert [chunk async for chunk in stream] == ["complete"]
+        async def collect() -> list[str]:
+            return [chunk async for chunk in stream]
+
+        assert await asyncio.wait_for(collect(), timeout=1.1 if use_total_budget else 2.5) == [
+            "complete",
+        ]
         assert stream.finish_reason == "stop"
         # Observe TCP closure while the HTTP client and ChatStream are still held.
         await asyncio.wait_for(disconnected.wait(), timeout=1.0)
@@ -127,7 +138,7 @@ async def test_stream_terminal_controls_over_http(
         ) as client,
     ):
         stream = client.chat_stream("gpt-4o", [{"role": "user", "content": "hi"}])
-        async with asyncio.timeout(2.5):
+        async def check_stream() -> None:
             assert await anext(stream) == "complete"
             if tail == "silence":
                 with pytest.raises(httpx.ReadTimeout):
@@ -136,4 +147,42 @@ async def test_stream_terminal_controls_over_http(
             else:
                 assert [chunk async for chunk in stream] == []
                 assert stream.finish_reason == "stop"
+
+        await asyncio.wait_for(check_stream(), timeout=2.5)
+    assert _DEADLINE_LOG not in caplog.messages
+
+
+@pytest.mark.parametrize("use_factory", [True, False], ids=["factory", "initializer"])
+async def test_stream_construction_accepts_legacy_arguments(use_factory: bool) -> None:
+    async with httpx.AsyncClient() as http:
+        def get_http() -> httpx.AsyncClient:
+            return http
+
+        if use_factory:
+            stream = ChatStream._from_http_factory(get_http, {})
+        else:
+            stream = ChatStream.__new__(ChatStream)
+            stream._initialize(get_http, {})
+        assert stream.finish_reason is None
+        await stream.aclose()
+
+
+async def test_post_terminal_read_timeout_error_propagates(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    read_error = asyncio.TimeoutError("upstream read failed")
+
+    class FailingBody(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"choices":[{"delta":{"content":"complete"},"finish_reason":"stop"}]}\n\n'
+            raise read_error
+
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=FailingBody()))
+    async with httpx.AsyncClient(base_url="http://test/v1", transport=transport) as http:
+        stream = ChatStream(http, {})
+        assert await anext(stream) == "complete"
+        assert stream.finish_reason == "stop"
+        with pytest.raises(asyncio.TimeoutError) as caught:
+            await anext(stream)
+        assert caught.value is read_error
     assert _DEADLINE_LOG not in caplog.messages

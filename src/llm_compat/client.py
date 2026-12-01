@@ -57,13 +57,12 @@ async def _iterate_sse_stream(
                 if remaining <= 0:
                     break
                 # Limit the read, not the caller's code between yielded chunks.
-                # pyproject.toml declares requires-python = ">=3.11", so stdlib asyncio.timeout is guaranteed.
-                tail_timeout = asyncio.timeout(remaining)
+                # Keep the read task to distinguish deadline cancellation from a read error.
+                read = asyncio.ensure_future(anext(lines, None))
                 try:
-                    async with tail_timeout:
-                        line = await anext(lines, None)
-                except TimeoutError:
-                    if not tail_timeout.expired():
+                    line = await asyncio.wait_for(read, timeout=remaining)
+                except asyncio.TimeoutError:
+                    if not read.cancelled():
                         raise
                     break
             if line is None:
@@ -104,7 +103,7 @@ class ChatStream(AsyncIterator[str]):
         cls,
         get_http: Callable[[], httpx.AsyncClient],
         payload: dict[str, Any],
-        total_timeout: float | None,
+        total_timeout: float | None = None,
     ) -> ChatStream:
         """Create a stream that resolves its HTTP client when first consumed.
 
@@ -124,7 +123,7 @@ class ChatStream(AsyncIterator[str]):
         self,
         get_http: Callable[[], httpx.AsyncClient],
         payload: dict[str, Any],
-        total_timeout: float | None,
+        total_timeout: float | None = None,
     ) -> None:
         """Initialize the iterator for both direct and deferred construction.
 
