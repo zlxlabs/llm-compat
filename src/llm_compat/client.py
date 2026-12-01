@@ -43,28 +43,29 @@ async def _iterate_sse_stream(
     total_timeout: float | None,
 ) -> AsyncGenerator[str, None]:
     request_deadline = None if total_timeout is None else time.monotonic() + total_timeout
-    tail_deadline: float | None = None
+    tail_budget: float | None = None
     async with get_http().stream(
         "POST", "/chat/completions", json=payload
     ) as response:
         response.raise_for_status()
         lines = response.aiter_lines()
         while True:
-            if tail_deadline is None:
+            if tail_budget is None:
                 line = await anext(lines, None)
             else:
-                remaining = tail_deadline - time.monotonic()
-                if remaining <= 0:
+                if tail_budget <= 0:
                     break
                 # Limit the read, not the caller's code between yielded chunks.
                 # Keep the read task to distinguish deadline cancellation from a read error.
+                wait_start = time.monotonic()
                 read = asyncio.ensure_future(anext(lines, None))
                 try:
-                    line = await asyncio.wait_for(read, timeout=remaining)
+                    line = await asyncio.wait_for(read, timeout=tail_budget)
                 except asyncio.TimeoutError:  # noqa: UP041 (distinct on Python 3.10)
                     if not read.cancelled():
                         raise
                     break
+                tail_budget -= max(0.0, time.monotonic() - wait_start)
             if line is None:
                 return
             if not line.startswith("data: "):
@@ -81,10 +82,11 @@ async def _iterate_sse_stream(
                 finish_reason = choice.get("finish_reason")
                 if isinstance(finish_reason, str) and finish_reason:
                     state.finish_reason = finish_reason
-                    if tail_deadline is None:
-                        tail_deadline = time.monotonic() + _STREAM_TAIL_GRACE_SECONDS
+                    if tail_budget is None:
+                        tail_budget = _STREAM_TAIL_GRACE_SECONDS
                         if request_deadline is not None:
-                            tail_deadline = min(tail_deadline, request_deadline)
+                            remaining = max(0.0, request_deadline - time.monotonic())
+                            tail_budget = min(tail_budget, remaining)
                 delta = choice.get("delta", {})
                 content = delta.get("content")
                 if content:
@@ -110,7 +112,7 @@ class ChatStream(AsyncIterator[str]):
         Args:
             get_http: Function that returns the current HTTP client.
             payload: Request body for the stream.
-            total_timeout: Request budget that caps the post-terminal deadline.
+            total_timeout: Request budget that caps the initial post-terminal I/O budget.
 
         Returns:
             The unstarted stream.
@@ -130,7 +132,7 @@ class ChatStream(AsyncIterator[str]):
         Args:
             get_http: Function that supplies the HTTP client on first iteration.
             payload: Request body for the stream.
-            total_timeout: Request budget that caps the post-terminal deadline.
+            total_timeout: Request budget that caps the initial post-terminal I/O budget.
         """
         self._state = _StreamState()
         self._finished = False

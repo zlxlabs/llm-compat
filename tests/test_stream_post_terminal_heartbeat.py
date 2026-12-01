@@ -12,7 +12,7 @@ import pytest
 
 from llm_compat import ChatStream, LLMClient
 
-_Tail = Literal["heartbeat", "done", "eof", "silence"]
+_Tail = Literal["heartbeat", "done", "eof", "silence", "buffered"]
 _DEADLINE_LOG = "SSE stream post-terminal deadline exceeded; closing response"
 
 
@@ -40,11 +40,20 @@ async def _sse_server(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                 b"Transfer-Encoding: chunked\r\n\r\n"
             )
-            await send(b'data: {"choices":[{"delta":{"content":"complete"}}]}\n\n')
-            if tail != "silence":
-                if terminal_delay:
-                    await asyncio.sleep(terminal_delay)
-                await send(b'data: {"choices":[{"finish_reason":"stop"}]}\n\n')
+            if tail == "buffered":
+                await send(
+                    b'data: {"choices":[{"delta":{"content":"first"},'
+                    b'"finish_reason":"length"}]}\n\n'
+                    b'data: {"choices":[{"delta":{"content":"second"},"finish_reason":null}]}\n\n'
+                    b'data: {"choices":[{"finish_reason":"content_filter"}]}\n\n'
+                    b"data: [DONE]\n\n"
+                )
+            else:
+                await send(b'data: {"choices":[{"delta":{"content":"complete"}}]}\n\n')
+                if tail != "silence":
+                    if terminal_delay:
+                        await asyncio.sleep(terminal_delay)
+                    await send(b'data: {"choices":[{"finish_reason":"stop"}]}\n\n')
             if tail == "eof":
                 writer.write(b"0\r\n\r\n")
                 await writer.drain()
@@ -59,7 +68,7 @@ async def _sse_server(
                 with suppress(ConnectionResetError, BrokenPipeError):
                     while True:
                         try:
-                            assert await asyncio.wait_for(reader.read(1), timeout=0.02) == b""
+                            assert await asyncio.wait_for(reader.read(1), timeout=0.1) == b""
                             break
                         except asyncio.TimeoutError:  # noqa: UP041 (distinct on Python 3.10)
                             await send(b": ping\n\n")
@@ -71,7 +80,7 @@ async def _sse_server(
         finally:
             writer.close()
             with suppress(ConnectionResetError, BrokenPipeError):
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
 
     handlers: list[asyncio.Task[None]] = []
     server = await asyncio.start_server(
@@ -79,14 +88,15 @@ async def _sse_server(
         "127.0.0.1", 0,
     )
     try:
-        async with server:
-            yield server.sockets[0].getsockname()[1], disconnected
-        await asyncio.gather(*handlers)
+        yield server.sockets[0].getsockname()[1], disconnected
+        await asyncio.wait_for(asyncio.gather(*handlers), timeout=2.0)
     finally:
+        server.close()
         for handler in handlers:
             if not handler.done():
                 handler.cancel()
-        await asyncio.gather(*handlers, return_exceptions=True)
+        await asyncio.wait_for(asyncio.gather(*handlers, return_exceptions=True), timeout=2.0)
+        await asyncio.wait_for(server.wait_closed(), timeout=1.0)
 
 
 @pytest.mark.parametrize(
@@ -123,6 +133,30 @@ async def test_post_terminal_heartbeats_cannot_extend_deadline(
     assert caplog.record_tuples.count(("llm_compat.client", logging.WARNING, _DEADLINE_LOG)) == 1
 
 
+async def test_slow_consumer_keeps_buffered_post_terminal_content(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async with (
+        _sse_server("buffered") as (port, disconnected),
+        LLMClient(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            api_key="sk-test",
+            timeout=httpx.Timeout(2.0),
+        ) as client,
+    ):
+        stream = client.chat_stream("gpt-4o", [{"role": "user", "content": "hi"}])
+        chunks = [await anext(stream)]
+        assert chunks == ["first"]
+        assert stream.finish_reason == "length"
+        await asyncio.sleep(1.2)
+        chunks.extend([chunk async for chunk in stream])
+        assert chunks == ["first", "second"]
+        assert stream.finish_reason == "content_filter"
+        await asyncio.wait_for(disconnected.wait(), timeout=1.0)
+
+    assert _DEADLINE_LOG not in caplog.messages
+
+
 @pytest.mark.parametrize("tail", ["done", "eof", "silence"])
 async def test_stream_terminal_controls_over_http(
     tail: _Tail, caplog: pytest.LogCaptureFixture,
@@ -133,7 +167,7 @@ async def test_stream_terminal_controls_over_http(
         LLMClient(
             base_url=f"http://127.0.0.1:{port}/v1",
             api_key="sk-test",
-            timeout=httpx.Timeout(0.2),
+            timeout=httpx.Timeout(read=0.2, connect=2.0, write=2.0, pool=2.0),
             **options,
         ) as client,
     ):
