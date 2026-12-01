@@ -61,7 +61,7 @@ async def _iterate_sse_stream(
                 read = asyncio.ensure_future(anext(lines, None))
                 try:
                     line = await asyncio.wait_for(read, timeout=remaining)
-                except asyncio.TimeoutError:
+                except asyncio.TimeoutError:  # noqa: UP041 (distinct on Python 3.10)
                     if not read.cancelled():
                         raise
                     break

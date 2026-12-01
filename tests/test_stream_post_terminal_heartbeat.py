@@ -61,7 +61,7 @@ async def _sse_server(
                         try:
                             assert await asyncio.wait_for(reader.read(1), timeout=0.02) == b""
                             break
-                        except asyncio.TimeoutError:
+                        except asyncio.TimeoutError:  # noqa: UP041 (distinct on Python 3.10)
                             await send(b": ping\n\n")
                             pings += 1
                 assert pings >= 2
@@ -170,11 +170,13 @@ async def test_stream_construction_accepts_legacy_arguments(use_factory: bool) -
 async def test_post_terminal_read_timeout_error_propagates(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    read_error = asyncio.TimeoutError("upstream read failed")
+    read_error = asyncio.TimeoutError("upstream read failed")  # noqa: UP041 (Python 3.10)
 
     class FailingBody(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
-            yield b'data: {"choices":[{"delta":{"content":"complete"},"finish_reason":"stop"}]}\n\n'
+            yield (
+                b'data: {"choices":[{"delta":{"content":"complete"},"finish_reason":"stop"}]}\n\n'
+            )
             raise read_error
 
     transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=FailingBody()))
