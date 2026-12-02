@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from typing import Any, TypeVar, cast
@@ -17,6 +18,8 @@ from .retry import _async_retry_call
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
+
+_STREAM_TAIL_GRACE_SECONDS = 1.0
 
 
 class _StreamState:
@@ -38,17 +41,55 @@ async def _iterate_sse_stream(
     get_http: Callable[[], httpx.AsyncClient],
     payload: dict[str, Any],
     state: _StreamState,
+    total_timeout: float | None,
 ) -> AsyncGenerator[str, None]:
+    request_deadline = None if total_timeout is None else time.monotonic() + total_timeout
+    tail_budget: float | None = None
     async with get_http().stream(
         "POST", "/chat/completions", json=payload
     ) as response:
         response.raise_for_status()
-        async for line in response.aiter_lines():
+        lines = response.aiter_lines()
+        while True:
+            if tail_budget is None:
+                line = await anext(lines, None)
+            else:
+                if tail_budget <= 0:
+                    break
+                # Limit the read, not the caller's code between yielded chunks.
+                wait_start = time.monotonic()
+                try:
+                    # Keep the legacy path explicitly gated for the compatibility check.
+                    if sys.version_info >= (3, 11):  # noqa: UP036
+                        # Read in place: wait_for can swallow external cancellation
+                        # when its child task completes at the same time (CPython #86296).
+                        tail_timeout = asyncio.timeout(tail_budget)
+                        try:
+                            async with tail_timeout:
+                                line = await anext(lines, None)
+                        except TimeoutError:
+                            if not tail_timeout.expired():
+                                raise
+                            break
+                    else:
+                        # Keep the read task to distinguish deadline cancellation
+                        # from a read error.
+                        read = asyncio.ensure_future(anext(lines, None))
+                        try:
+                            line = await asyncio.wait_for(read, timeout=tail_budget)
+                        except asyncio.TimeoutError:  # noqa: UP041 (distinct on Python 3.10)
+                            if not read.cancelled():
+                                raise
+                            break
+                finally:
+                    tail_budget -= max(0.0, time.monotonic() - wait_start)
+            if line is None:
+                return
             if not line.startswith("data: "):
                 continue
             data_str = line[6:].strip()
             if data_str == "[DONE]":
-                break
+                return
             try:
                 chunk = json.loads(data_str)
                 choices = chunk.get("choices", [])
@@ -58,49 +99,63 @@ async def _iterate_sse_stream(
                 finish_reason = choice.get("finish_reason")
                 if isinstance(finish_reason, str) and finish_reason:
                     state.finish_reason = finish_reason
+                    if tail_budget is None:
+                        tail_budget = _STREAM_TAIL_GRACE_SECONDS
+                        if request_deadline is not None:
+                            remaining = max(0.0, request_deadline - time.monotonic())
+                            tail_budget = min(tail_budget, remaining)
                 delta = choice.get("delta", {})
                 content = delta.get("content")
                 if content:
                     yield content
             except (json.JSONDecodeError, IndexError, KeyError):
                 continue
+        logger.warning("SSE stream post-terminal deadline exceeded; closing response")
 
 
 class ChatStream(AsyncIterator[str]):
     def __init__(self, http: httpx.AsyncClient, payload: dict[str, Any]) -> None:
-        self._initialize(lambda: http, payload)
+        self._initialize(lambda: http, payload, total_timeout=None)
 
     @classmethod
     def _from_http_factory(
-        cls, get_http: Callable[[], httpx.AsyncClient], payload: dict[str, Any],
+        cls,
+        get_http: Callable[[], httpx.AsyncClient],
+        payload: dict[str, Any],
+        total_timeout: float | None = None,
     ) -> ChatStream:
         """Create a stream that resolves its HTTP client when first consumed.
 
         Args:
             get_http: Function that returns the current HTTP client.
             payload: Request body for the stream.
+            total_timeout: Request budget that caps the initial post-terminal I/O budget.
 
         Returns:
             The unstarted stream.
         """
         stream = cls.__new__(cls)
-        stream._initialize(get_http, payload)
+        stream._initialize(get_http, payload, total_timeout)
         return stream
 
     def _initialize(
-        self, get_http: Callable[[], httpx.AsyncClient], payload: dict[str, Any],
+        self,
+        get_http: Callable[[], httpx.AsyncClient],
+        payload: dict[str, Any],
+        total_timeout: float | None = None,
     ) -> None:
         """Initialize the iterator for both direct and deferred construction.
 
         Args:
             get_http: Function that supplies the HTTP client on first iteration.
             payload: Request body for the stream.
+            total_timeout: Request budget that caps the initial post-terminal I/O budget.
         """
         self._state = _StreamState()
         self._finished = False
         # 生成器不捕获 self：调用方丢弃引用后，流对象与生成器按引用计数
         # 立即终结，连接随之释放（与裸 async generator 行为一致）。
-        self._iterator = _iterate_sse_stream(get_http, payload, self._state)
+        self._iterator = _iterate_sse_stream(get_http, payload, self._state, total_timeout)
 
     @property
     def finish_reason(self) -> str | None:
@@ -338,7 +393,7 @@ class LLMClient(BaseClient):
         payload = self._build_payload(model, messages, reasoning_effort, stream=True, **extra)
         self._log_single_chat(payload, request_id, messages)
 
-        return ChatStream._from_http_factory(self._get_http, payload)
+        return ChatStream._from_http_factory(self._get_http, payload, self._total_timeout)
 
     async def chat_image(
         self,
