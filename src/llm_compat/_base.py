@@ -377,7 +377,9 @@ class BaseClient:
             raise LLMCallError("Response must be a dict", error_kind="malformed_response")
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
-            raise LLMCallError("Response choices must be a non-empty list", error_kind="malformed_response")
+            raise LLMCallError(
+                "Response choices must be a non-empty list", error_kind="malformed_response"
+            )
         choice = choices[0]
         if not isinstance(choice, dict):
             raise LLMCallError("First choice must be a dict", error_kind="malformed_response")

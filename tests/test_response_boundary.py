@@ -3,10 +3,10 @@ from __future__ import annotations
 import pytest
 from pytest_httpx import HTTPXMock
 
+from llm_compat._types import TokenUsage
 from llm_compat.client import LLMClient
 from llm_compat.errors import LLMCallError
 from llm_compat.sync import SyncLLMClient
-from llm_compat._types import TokenUsage
 
 MESSAGES = [{"role": "user", "content": "hello"}]
 
@@ -43,7 +43,8 @@ async def test_malformed_envelope(httpx_mock: HTTPXMock, payload: object,
     ({"prompt_tokens": None, "completion_tokens": None, "total_tokens": None}, None),
     ({"prompt_tokens": True}, None),
     ({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}, TokenUsage(0, 0, 0, 0)),
-    ({"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": None}, TokenUsage(10, 20, 0, 0)),
+    ({"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": None},
+     TokenUsage(10, 20, 0, 0)),
     ({"completion_tokens_details": {"reasoning_tokens": 5}}, TokenUsage(0, 0, 0, 5)),
 ])
 @pytest.mark.parametrize("omit", [False, True])
