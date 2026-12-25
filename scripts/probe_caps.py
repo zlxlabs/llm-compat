@@ -1,9 +1,10 @@
 """Probe reasoning fields accepted by an OpenAI-compatible gateway.
 
 The probe is deliberately conservative: a request which does not provide
-enough evidence is reported as ``inconclusive`` and never becomes a caps
-fragment.  The script only reads ``LLM_API_KEY`` from the environment and
-never writes provider source files.
+enough evidence is reported as ``inconclusive``.  Results stay per-model;
+the script never extrapolates a copyable shared-family caps snippet from a
+single sample.  It only reads ``LLM_API_KEY`` from the environment and never
+writes provider source files.
 """
 
 from __future__ import annotations
@@ -90,6 +91,7 @@ class ProbeOutcome:
 class ModelProbe:
     model: str
     family: str
+    matched: bool
     control: RequestObservation
     outcomes: tuple[ProbeOutcome, ...]
 
@@ -136,7 +138,7 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "对 OpenAI 兼容网关实测 reasoning_effort 与 thinking 字段。"
             "每个字段发送 2 次样本，并以不带字段的对照请求验证 reasoning_tokens；"
-            "只有证据充分的结果才会生成 caps 片段。"
+            "报告只输出逐模型矩阵、匹配状态与同族冲突提示。"
         )
     )
     parser.add_argument(
@@ -403,7 +405,8 @@ class ProbeRunner:
         raise RuntimeError("unreachable retry loop")
 
     async def _probe_model(self, client: httpx.AsyncClient, model: str) -> ModelProbe:
-        family = detect_provider(model).family
+        detection = detect_provider(model)
+        family = detection.family
         control_field = ProbeField("control", {})
         control = await self._request(client, control_field, self._payload(model))
 
@@ -422,7 +425,13 @@ class ProbeRunner:
                     samples=(samples[0], samples[1]),
                 )
             )
-        return ModelProbe(model=model, family=family, control=control, outcomes=tuple(outcomes))
+        return ModelProbe(
+            model=model,
+            family=family,
+            matched=detection.matched,
+            control=control,
+            outcomes=tuple(outcomes),
+        )
 
     async def run(self) -> ProbeReport:
         headers = {
@@ -575,70 +584,37 @@ def _format_attempts(values: Sequence[int]) -> str:
     return "/".join(formatted)
 
 
-def _format_caps_set(efforts: Sequence[str]) -> str:
-    if not efforts:
-        return "frozenset()"
-    values = ", ".join(f'"{effort}"' for effort in efforts)
-    return f"frozenset({{{values}}})"
+def _matched_label(matched: bool) -> str:
+    return "是" if matched else "否"
 
 
-def _caps_fragment(probe: ModelProbe) -> tuple[str, str] | None:
-    """Return a copyable partial caps entry only when every cell is determinate."""
-    if not _baseline_is_valid(probe.control) or any(
-        outcome.state == "inconclusive" for outcome in probe.outcomes
-    ):
-        return None
-
-    by_field = {outcome.field: outcome for outcome in probe.outcomes}
-    efforts = tuple(
-        effort
-        for effort in EFFORT_VALUES
-        if by_field[f"reasoning_effort={effort}"].state == "supported"
+def _probe_signature(probe: ModelProbe) -> tuple[tuple[str, str, bool | None], ...]:
+    return tuple(
+        (outcome.field, outcome.state, outcome.thinking_disabled) for outcome in probe.outcomes
     )
 
-    disable_mode: str | None = None
-    representable_closers = (
-        ("thinking={type:disabled}", "native"),
-        ("reasoning_effort=none", "effort_none"),
-        ("reasoning_effort=minimal", "minimal_fallback"),
-    )
-    for field, mode in representable_closers:
-        outcome = by_field[field]
-        if outcome.state == "supported" and outcome.thinking_disabled is True:
-            disable_mode = mode
-            break
 
-    if disable_mode is None:
-        raw_closer = next(
-            (
-                outcome.field
-                for outcome in probe.outcomes
-                if outcome.state == "supported" and outcome.thinking_disabled is True
-            ),
-            None,
-        )
-        if raw_closer is not None:
-            return (
-                "",
-                f"{probe.model} ({probe.family}) 有可关闭思考的原始字段 {raw_closer}，"
-                "但当前 providers.py 没有可安全映射的 disable_mode；不生成 caps 片段。",
+def _family_conflict_notes(report: ProbeReport) -> list[str]:
+    grouped: dict[str, list[ModelProbe]] = {}
+    for probe in report.model_probes:
+        if probe.matched:
+            grouped.setdefault(probe.family, []).append(probe)
+    notes: list[str] = []
+    for family, probes in grouped.items():
+        if len(probes) < 2:
+            continue
+        signatures = {_probe_signature(probe) for probe in probes}
+        if len(signatures) > 1:
+            models = "、".join(f"`{probe.model}`" for probe in probes)
+            notes.append(
+                f"同族 `{family}` 的模型结果不一致：{models}；"
+                "请按逐模型矩阵人工处理，不要当作共享族配置。"
             )
-        disable_mode = "unsupported"
-
-    fragment = (
-        f'"{probe.family}": {{\n'
-        f'    "disable_mode": "{disable_mode}",\n'
-        f'    "efforts": {_format_caps_set(efforts)},\n'
-        "},"
-    )
-    return fragment, (
-        f"{probe.model} ({probe.family}) 的候选片段；仅覆盖本探针实测的 disable_mode/efforts，"
-        "请保留现有 supports_vision/json_mode 并人工审阅。"
-    )
+    return notes
 
 
 def render_report(report: ProbeReport) -> str:
-    """Render a redacted Markdown report and safe, manually-reviewable snippets."""
+    """Render a redacted Markdown matrix with match status and conflict hints."""
     lines = [
         "# Provider caps 探针报告",
         "",
@@ -646,13 +622,13 @@ def render_report(report: ProbeReport) -> str:
         f"- 生成时间：`{report.generated_at}`",
         "- 每个字段采样：2 次；429/5xx/超时/网络错误最多额外重试 2 次",
         "- 判定：`supported` / `unsupported` / `inconclusive`",
-        "- `inconclusive` 不生成 caps 片段，需修复网络/响应证据后重跑",
+        "- 报告只保留逐模型实测矩阵，不从单模型样本外推可复制的共享族配置",
         "",
         "## Markdown 矩阵",
         "",
-        "| 模型 | family | 字段 | 状态 | 网关接受 | HTTP | reasoning_tokens | "
+        "| 模型 | family | matched | 字段 | 状态 | 网关接受 | HTTP | reasoning_tokens | "
         "思考已关闭 | 尝试次数 | 说明 |",
-        "|---|---|---|---|---|---|---:|---|---:|---|",
+        "|---|---|---|---|---|---|---|---:|---|---:|---|",
     ]
     for probe in report.model_probes:
         control_state = _control_state(probe.control)
@@ -661,8 +637,9 @@ def render_report(report: ProbeReport) -> str:
             if control_state == "supported"
             else "对照不可用；不能证明关闭思考"
         )
+        matched = _matched_label(probe.matched)
         lines.append(
-            f"| `{probe.model}` | `{probe.family}` | `control` | `{control_state}` | "
+            f"| `{probe.model}` | `{probe.family}` | `{matched}` | `control` | `{control_state}` | "
             f"{'是' if control_state == 'supported' else '—'} | "
             f"{_format_http_codes((probe.control.status_code,))} | "
             f"{_format_reasoning((probe.control.reasoning_tokens,))} | — | "
@@ -684,7 +661,7 @@ def render_report(report: ProbeReport) -> str:
                 else "—"
             )
             lines.append(
-                f"| `{outcome.model}` | `{outcome.family}` | `{outcome.field}` | "
+                f"| `{outcome.model}` | `{outcome.family}` | `{matched}` | `{outcome.field}` | "
                 f"`{outcome.state}` | "
                 f"{accepted} | "
                 f"{_format_http_codes(outcome.status_codes)} | "
@@ -692,34 +669,17 @@ def render_report(report: ProbeReport) -> str:
                 f"{_format_attempts(outcome.attempts)} | {outcome.detail} |"
             )
 
-    lines.extend(["", "## 可复制的 caps 片段", ""])
-    snippets = 0
-    for probe in report.model_probes:
-        candidate = _caps_fragment(probe)
-        if candidate is None:
-            lines.append(f"- `{probe.model}`：含 `inconclusive` 或无有效对照，不生成片段。")
-            continue
-        fragment, note = candidate
-        if fragment:
-            snippets += 1
-            lines.extend(
-                [
-                    f"### {probe.model} ({probe.family})",
-                    "",
-                    "```python",
-                    fragment,
-                    "```",
-                    "",
-                    f"> {note}",
-                    "",
-                ]
-            )
-        else:
-            lines.extend([f"- {note}", ""])
-    if snippets == 0:
+    lines.extend(["", "## 匹配与冲突", ""])
+    unmatched = [probe for probe in report.model_probes if not probe.matched]
+    for probe in unmatched:
         lines.append(
-            "本次没有生成任何 caps 片段；这是安全的保守结果，请按报告提示重跑或人工处理。"
+            f"- `{probe.model}`：未匹配已知族，family 回退为 `{probe.family}`；"
+            "矩阵仅记录该模型实测，不外推共享族配置。"
         )
+    conflict_notes = _family_conflict_notes(report)
+    lines.extend(f"- {note}" for note in conflict_notes)
+    if not unmatched and not conflict_notes:
+        lines.append("本次探测未发现未匹配模型或同族冲突。")
     return "\n".join(lines).rstrip() + "\n"
 
 

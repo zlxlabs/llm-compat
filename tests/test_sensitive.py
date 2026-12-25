@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import pytest
+
+from llm_compat import sensitive
 from llm_compat.sensitive import SensitiveDetector
 
 
@@ -60,3 +63,21 @@ class TestSensitiveDetector:
     def test_words_property_empty(self):
         detector = SensitiveDetector(words=[])
         assert detector.words == []
+
+    def test_init_snapshots_words_list(self):
+        words = ["foo", "bar"]
+        detector = SensitiveDetector(words=words)
+        words.append("baz")
+        words[0] = "changed"
+        assert detector.words == ["foo", "bar"]
+        assert detector.detect("foo baz") == ["foo"]
+
+    @pytest.mark.parametrize("use_automaton", [False, True])
+    def test_detect_preserves_order_and_dedupes_case_variants(
+        self, monkeypatch: pytest.MonkeyPatch, use_automaton: bool
+    ) -> None:
+        if use_automaton:
+            pytest.importorskip("ahocorasick")
+        monkeypatch.setattr(sensitive, "_HAS_AHOCORASICK", use_automaton)
+        detector = SensitiveDetector(words=["foo", "FOO", "foo"])
+        assert detector.detect("foo") == ["foo", "FOO"]

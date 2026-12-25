@@ -84,6 +84,8 @@ def build_caps_document() -> dict[str, Any]:
             providers._DEFAULT_CAPS,
             "未知 family 的兜底能力；用于完全未知的 provider family。",
         ),
+        # Keep the exported note byte-stable with caps.json; public
+        # register_provider now requires a complete validated caps snapshot.
         "partial_caps_defaults": _serialize_default_caps(
             providers._PARTIAL_CAPS_DEFAULTS,
             "不完整自定义 caps 的字段兜底；用于 register_provider 传入部分能力时的兼容路径。",

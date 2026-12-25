@@ -134,7 +134,7 @@ else:
     print(f"\nfinish_reason: {stream.finish_reason}")  # stop、length、content_filter 等
 ```
 
-读完流后可从 `stream.finish_reason` 查看终态；没有非空 `finish_reason` 时会抛 `IncompleteStreamError`，即使上游已经发送 `[DONE]`。调用方提前停止迭代时不会校验终态，连接会随引用释放自动归还连接池；如需立即显式释放，可调用 `await stream.aclose()`。流式模式不支持结构化 JSON 输出和响应端 content fallback。前置敏感词检测可部分覆盖流式场景。
+读完流后可从 `stream.finish_reason` 查看终态；没有非空 `finish_reason` 时会抛 `IncompleteStreamError`，即使上游已经发送 `[DONE]`。调用方提前停止迭代时不会校验终态，连接会随引用释放自动归还连接池；如需立即显式释放，可调用 `await stream.aclose()`。流式模式不支持结构化 JSON 输出和响应端 content fallback。前置敏感词检测可部分覆盖流式场景。`chat_stream()` 在发包前拒绝 `n > 1`（含 `extra` 与 `extra_body` 中的数值 `n`）；`max_concurrency` 不限制流式请求。
 
 ### chat_image() / chat_images() — 多模态
 
@@ -440,7 +440,7 @@ client = LLMClient(
 client = LLMClient(..., max_concurrency=30)
 ```
 
-内部 `asyncio.Semaphore`，不设则不限制。
+内部 `asyncio.Semaphore`，不设则不限制。`max_concurrency` 仅限制非流式请求（`chat()` / `chat_json()` 等），不作用于 `chat_stream()`。
 
 ### 生命周期 Hook
 
@@ -733,7 +733,7 @@ class LLMClient:
 | `on_all_refused` | `Literal["raise", "return_best"]` | `"return_best"` | 链耗尽时救援推断层最佳候选或抛错 |
 | `sensitive_detector` | `SensitiveDetector` | `None` | 前置敏感词检测器（手动词库） |
 | `sensitive_words_url` | `str \| list[str]` | `None` | 从 URL 加载敏感词（纯文本格式） |
-| `max_concurrency` | `int` | `None` | 最大并发数 |
+| `max_concurrency` | `int` | `None` | 最大并发数；仅限制非流式请求 |
 | `on_success` | `(str, int) → None` | `None` | 成功回调 (model, latency_ms) |
 | `on_error` | `(str, Exception) → None` | `None` | 错误回调 (model, error) |
 | `pre_request` | `(str) → bool` | `None` | 请求前置检查，返回 False 跳过 |

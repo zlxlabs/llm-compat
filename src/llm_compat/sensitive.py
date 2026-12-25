@@ -14,10 +14,10 @@ except ImportError:
 
 class SensitiveDetector:
     def __init__(self, words: list[str]) -> None:
-        self._words = words
-        if _HAS_AHOCORASICK and words:
+        self._words = list(words)
+        if _HAS_AHOCORASICK and self._words:
             self._automaton = ahocorasick.Automaton()
-            for word in words:
+            for word in self._words:
                 self._automaton.add_word(word.lower(), word)
             self._automaton.make_automaton()
         else:
@@ -49,5 +49,14 @@ class SensitiveDetector:
             return []
         text_lower = text.lower()
         if self._automaton is not None:
-            return list({word for _, word in self._automaton.iter(text_lower)})
-        return [w for w in self._words if w.lower() in text_lower]
+            matched = {word.lower() for _, word in self._automaton.iter(text_lower)}
+            hits = [word for word in self._words if word.lower() in matched]
+        else:
+            hits = [word for word in self._words if word.lower() in text_lower]
+        unique: list[str] = []
+        seen: set[str] = set()
+        for word in hits:
+            if word not in seen:
+                seen.add(word)
+                unique.append(word)
+        return unique
