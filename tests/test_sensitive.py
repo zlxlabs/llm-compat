@@ -93,3 +93,13 @@ class TestSensitiveDetector:
         assert detector.contains("clean text") is False
         assert detector.detect("clean text") == []
         assert detector.detect("foo") == ["foo", "FOO"]
+
+    @pytest.mark.parametrize("use_automaton", [False, True])
+    def test_detect_preserves_interleaved_case_variant_order(
+        self, monkeypatch: pytest.MonkeyPatch, use_automaton: bool
+    ) -> None:
+        if use_automaton:
+            pytest.importorskip("ahocorasick")
+        monkeypatch.setattr(sensitive, "_HAS_AHOCORASICK", use_automaton)
+        detector = SensitiveDetector(words=["foo", "bar", "FOO"])
+        assert detector.detect("foo bar") == ["foo", "bar", "FOO"]
