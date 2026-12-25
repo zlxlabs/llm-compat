@@ -48,7 +48,9 @@ def _clean_schema_for_strict(schema: dict[str, Any], path: str = "$") -> dict[st
     properties = schema.get("properties")
     if schema.get("type") == "object" or properties is not None:
         additional = schema.get("additionalProperties", False)
-        if additional is not False or (properties is None and schema.get("additionalProperties") is not False):
+        if additional is not False or (
+            properties is None and schema.get("additionalProperties") is not False
+        ):
             raise ValueError(f"unsupported_strict_schema: dynamic object at {path}")
         schema["additionalProperties"] = False
         if properties is not None:
