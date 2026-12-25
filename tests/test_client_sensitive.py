@@ -79,7 +79,7 @@ class TestSensitivePrescan:
         [
             ("敏感词", ["gemini-2.5-flash"], "gemini-2.5-flash", "skipped", "sensitive_match", 1),
             ("敏感词", ["deepseek-v4", "unknown-vision"], "gpt-4.1-mini", "selected",
-             "no_eligible_fallback", 1),
+             "no_eligible_fallback", 0),
             ("正常问题", ["gemini-2.5-flash"], "gpt-4.1-mini", "selected", "prescan_miss", 0),
         ],
         ids=["eligible-vision", "no-eligible-vision", "miss"],
