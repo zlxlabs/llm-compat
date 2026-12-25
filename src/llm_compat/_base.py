@@ -606,7 +606,7 @@ class BaseClient:
         chain = resolve_fallback_chain(model, self._content_fallbacks)
         effective_chain = list(dict.fromkeys(
             candidate for candidate in filter_by_modality(
-                chain, needs_vision=self._has_vision_content(messages),
+                chain or [], needs_vision=self._has_vision_content(messages),
                 strict=self._strict_unknown_models,
             ) if candidate != model
         ))
