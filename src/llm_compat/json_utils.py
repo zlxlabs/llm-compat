@@ -43,6 +43,9 @@ def _find_list_field(model_cls: type[BaseModel]) -> str | None:
 
 
 def _clean_schema_for_strict(schema: dict[str, Any], path: str = "$") -> dict[str, Any]:
+    # OpenAI Structured Outputs strict=True requires all properties in required and
+    # rejects default metadata (otherwise HTTP 400, Refs #88). Pydantic defaulted
+    # fields are therefore still expected to be supplied by the model.
     schema.pop("title", None)
     schema.pop("default", None)
     properties = schema.get("properties")
@@ -59,6 +62,8 @@ def _clean_schema_for_strict(schema: dict[str, Any], path: str = "$") -> dict[st
                 _clean_schema_for_strict(prop, f"{path}.{name}")
     if isinstance(schema.get("items"), dict):
         _clean_schema_for_strict(schema["items"], f"{path}[]")
+    for index, item in enumerate(schema.get("prefixItems", [])):
+        _clean_schema_for_strict(item, f"{path}.prefixItems[{index}]")
     for name, definition in schema.get("$defs", {}).items():
         _clean_schema_for_strict(definition, f"{path}.$defs.{name}")
     for keyword in ("anyOf", "oneOf", "allOf"):

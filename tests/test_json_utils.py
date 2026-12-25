@@ -201,3 +201,28 @@ async def test_strict_schema_outbound_and_mapping_fail_fast() -> None:
         assert "title" not in obj and "default" not in obj
         for prop in obj["properties"].values():
             assert "title" not in prop and "default" not in prop
+
+
+def test_prefix_items_normalization_and_dynamic_mapping() -> None:
+    from llm_compat.json_utils import _clean_schema_for_strict
+
+    schema = {"type": "array", "prefixItems": [
+        {"type": "object", "title": "Record", "properties": {
+            "title": {"type": "string", "title": "Title", "default": ""},
+            "default": {"type": "integer", "default": 0},
+        }},
+        {"type": "null"},
+    ]}
+    _clean_schema_for_strict(schema)
+    obj = schema["prefixItems"][0]
+    assert obj["required"] == ["title", "default"]
+    assert obj["additionalProperties"] is False
+    assert "title" not in obj
+    assert obj["properties"] == {"title": {"type": "string"}, "default": {"type": "integer"}}
+    assert schema["prefixItems"][1] == {"type": "null"}
+
+    class TupleMapping(BaseModel):
+        pair: tuple[str, dict[str, int]]
+
+    with pytest.raises(ValueError, match=r"pair.*prefixItems\[1\]"):
+        pydantic_to_json_schema(TupleMapping)
