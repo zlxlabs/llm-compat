@@ -118,3 +118,111 @@ class TestPydanticToJsonSchema:
     def test_custom_name(self) -> None:
         schema = pydantic_to_json_schema(TagResult, name="MyCustomName")
         assert schema["name"] == "MyCustomName"
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_reject_nonstandard_constants(constant: str) -> None:
+    with pytest.raises(ValueError):
+        parse_json('{"a": ' + constant + '}')
+
+
+def test_inline_compositions_and_dynamic_objects() -> None:
+    from llm_compat.json_utils import _clean_schema_for_strict
+
+    schema = {"anyOf": [{"type": "array", "items": {"oneOf": [
+        {"type": "object", "properties": {"default": {"type": "string", "default": "x"}}}
+    ]}}], "allOf": [{"type": "object", "properties": {"title": {"type": "string"}}}]}
+    _clean_schema_for_strict(schema)
+    obj = schema["anyOf"][0]["items"]["oneOf"][0]
+    assert obj["required"] == ["default"]
+    assert obj["properties"]["default"] == {"type": "string"}
+    assert schema["allOf"][0]["required"] == ["title"]
+    for extra in (True, {}, {"type": "integer"}):
+        with pytest.raises(ValueError, match="unsupported_strict_schema.*scores"):
+            _clean_schema_for_strict({"type": "object", "properties": {
+                "scores": {"type": "object", "additionalProperties": extra}
+            }})
+    with pytest.raises(ValueError, match="unsupported_strict_schema"):
+        _clean_schema_for_strict({"type": "object"})
+
+
+async def test_strict_schema_outbound_and_mapping_fail_fast() -> None:
+    import json
+
+    import httpx
+    from pydantic import Field
+
+    from llm_compat import LLMClient
+
+    class Inner(BaseModel):
+        title: str = ""
+        default: int = 0
+
+    class Payload(BaseModel):
+        name: str
+        note: str = ""
+        x: int | None = None
+        tags: list[str] = Field(default_factory=list)
+        nested: Inner
+
+    class Mapping(BaseModel):
+        scores: dict[str, int]
+
+    class Outer(BaseModel):
+        nested: Mapping | None = None
+
+    Payload.model_rebuild()
+    Outer.model_rebuild()
+    requests: list[bytes] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request.content)
+        return httpx.Response(200, json={"choices": [{"message": {"content":
+            '{"name":"a","nested":{"title":"","default":0}}'},
+            "finish_reason": "stop"}]})
+
+    async with LLMClient(base_url="https://example.test/v1", api_key="x") as client:
+        client._http = httpx.AsyncClient(
+            base_url="https://example.test/v1", transport=httpx.MockTransport(handle)
+        )
+        await client.chat_json("gpt-5-mini", [], schema=Payload)
+        with pytest.raises(ValueError, match="unsupported_strict_schema.*scores"):
+            await client.chat_json("gpt-5-mini", [], schema=Outer)
+
+    assert len(requests) == 1
+    schema = json.loads(requests[0])["response_format"]["json_schema"]["schema"]
+    assert set(schema["required"]) == {"name", "note", "x", "tags", "nested"}
+    assert {"type": "null"} in schema["properties"]["x"]["anyOf"]
+    inner = schema["$defs"]["Inner"]
+    assert set(inner["required"]) == {"title", "default"}
+    assert set(inner["properties"]) == {"title", "default"}
+    for obj in (schema, inner):
+        assert obj["additionalProperties"] is False
+        assert "title" not in obj and "default" not in obj
+        for prop in obj["properties"].values():
+            assert "title" not in prop and "default" not in prop
+
+
+def test_prefix_items_normalization_and_dynamic_mapping() -> None:
+    from llm_compat.json_utils import _clean_schema_for_strict
+
+    schema = {"type": "array", "prefixItems": [
+        {"type": "object", "title": "Record", "properties": {
+            "title": {"type": "string", "title": "Title", "default": ""},
+            "default": {"type": "integer", "default": 0},
+        }},
+        {"type": "null"},
+    ]}
+    _clean_schema_for_strict(schema)
+    obj = schema["prefixItems"][0]
+    assert obj["required"] == ["title", "default"]
+    assert obj["additionalProperties"] is False
+    assert "title" not in obj
+    assert obj["properties"] == {"title": {"type": "string"}, "default": {"type": "integer"}}
+    assert schema["prefixItems"][1] == {"type": "null"}
+
+    class TupleMapping(BaseModel):
+        pair: tuple[str, dict[str, int]]
+
+    with pytest.raises(ValueError, match=r"pair.*prefixItems\[1\]"):
+        pydantic_to_json_schema(TupleMapping)
