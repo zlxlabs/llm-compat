@@ -185,9 +185,9 @@ async def test_strict_schema_outbound_and_mapping_fail_fast() -> None:
         client._http = httpx.AsyncClient(
             base_url="https://example.test/v1", transport=httpx.MockTransport(handle)
         )
-        await client.chat_json("gpt-4o", [], schema=Payload)
+        await client.chat_json("gpt-5-mini", [], schema=Payload)
         with pytest.raises(ValueError, match="unsupported_strict_schema.*scores"):
-            await client.chat_json("gpt-4o", [], schema=Outer)
+            await client.chat_json("gpt-5-mini", [], schema=Outer)
 
     assert len(requests) == 1
     schema = json.loads(requests[0])["response_format"]["json_schema"]["schema"]
