@@ -567,3 +567,24 @@ def test_text_refusal_200_is_inconclusive_not_thinking_disabled() -> None:
     assert observation.error_kind == "refusal"
     assert outcome.state == "inconclusive"
     assert outcome.thinking_disabled is None
+
+
+def test_fragmented_and_long_refusals_are_inconclusive() -> None:
+    for content in (
+        [{"text": "I'm sorry, but"}, {"text": "I cannot help with that request."}],
+        "I'm sorry, but I cannot help with that request. " + "More detail. " * 40,
+    ):
+        body = {"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
+        observation = _invalid_success_observation(body)
+        assert observation.error_kind == "refusal"
+        outcome = _classify(probe_caps.PROBE_FIELDS[0], first=observation, second=observation)
+        assert outcome.state == "inconclusive"
+
+
+def test_invalid_finish_reason_is_inconclusive() -> None:
+    for reason in ([], {}):
+        body = {"choices": [{"finish_reason": reason, "message": {"content": "ok"}}]}
+        observation = _invalid_success_observation(body)
+        assert observation.error_kind == "no_valid_output"
+        outcome = _classify(probe_caps.PROBE_FIELDS[0], first=observation, second=observation)
+        assert outcome.state == "inconclusive"

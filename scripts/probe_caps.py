@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from llm_compat.providers import detect_provider  # type: ignore[import-untyped]
-from llm_compat.refusal import detect_refusal
+from llm_compat.refusal import RefusalPolicy, detect_refusal
 
 ProbeState = Literal["supported", "unsupported", "inconclusive"]
 
@@ -299,7 +299,7 @@ def _message_text(content: object) -> str | None:
                 text = item.get("text")
                 if isinstance(text, str) and text.strip():
                     parts.append(text.strip())
-        return "".join(parts) or None
+        return "\n".join(parts) or None
     return None
 
 
@@ -315,6 +315,8 @@ def _invalid_success_kind(body: object) -> str | None:
         return "no_valid_output"
 
     finish_reason = choice.get("finish_reason")
+    if finish_reason is not None and not isinstance(finish_reason, str):
+        return "no_valid_output"
     if isinstance(finish_reason, str):
         normalized_reason = finish_reason.casefold()
         if normalized_reason in _CONTENT_FILTER_REASONS:
@@ -331,9 +333,13 @@ def _invalid_success_kind(body: object) -> str | None:
         content = message.get("content")
     if isinstance(refusal, str) and refusal.strip():
         return "refusal"
-    if _message_text(content) is None:
+    text = _message_text(content)
+    if text is None:
         return "no_valid_output"
-    if detect_refusal(body).is_refusal:
+    if detect_refusal(
+        {"choices": [{"message": {"content": text}}]},
+        policy=RefusalPolicy(max_content_length=max(300, len(text))),
+    ).is_refusal:
         return "refusal"
     return None
 

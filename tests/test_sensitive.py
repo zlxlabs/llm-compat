@@ -61,6 +61,25 @@ class TestSensitiveDetector:
         detector._automaton = _ReverseAutomaton()
         assert detector.detect("zzz") == ["a", "b"]
 
+    def test_case_collision_automaton(self):
+        class CollisionAutomaton:
+            def iter(self, text: str):
+                if "foo" in text:
+                    yield (2, "FOO")
+
+        detector = SensitiveDetector(["foo", "FOO"])
+        detector._automaton = CollisionAutomaton()
+        assert detector.detect("Foo") == ["foo", "FOO"]
+
+    def test_constructor_snapshots_words(self):
+        words = ["foo"]
+        detector = SensitiveDetector(words)
+        words[:] = ["bar"]
+        assert detector.words == ["foo"]
+        assert detector.contains("foo")
+        assert not detector.contains("bar")
+        assert detector.detect("foo bar") == ["foo"]
+
     def test_words_property(self):
         detector = SensitiveDetector(words=["词1", "词2"])
         assert detector.words == ["词1", "词2"]
