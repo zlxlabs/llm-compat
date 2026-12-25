@@ -18,6 +18,14 @@ T = TypeVar("T", bound=BaseModel)
 class SyncLLMClient(BaseClient):
     _http: httpx.Client | None = None
 
+    def __init__(
+        self, base_url: str, api_key: str, *, max_concurrency: int | None = None,
+        **kwargs: Any,
+    ) -> None:
+        if max_concurrency is not None:
+            raise ValueError("max_concurrency is supported only by async LLMClient")
+        super().__init__(base_url, api_key, max_concurrency=None, **kwargs)
+
     def _get_http(self) -> httpx.Client:
         if not hasattr(self, "_http") or self._http is None or self._http.is_closed:
             self._http = httpx.Client(

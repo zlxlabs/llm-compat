@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import random
 import time
 from collections.abc import Awaitable, Callable
@@ -30,7 +31,9 @@ def _get_retry_after(exc: Exception) -> float | None:
         val = exc.response.headers.get("Retry-After")
         if val:
             try:
-                return float(val)
+                delay = float(val)
+                if math.isfinite(delay) and delay >= 0:
+                    return delay
             except ValueError:
                 pass
     return None

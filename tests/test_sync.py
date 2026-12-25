@@ -25,6 +25,16 @@ def _chat_response(content: str) -> dict:
     }
 
 
+@pytest.mark.parametrize("value", [1, 0, -1])
+def test_max_concurrency_unsupported(value: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("base initialization must not run")
+
+    monkeypatch.setattr("llm_compat._base.BaseClient.__init__", forbidden)
+    with pytest.raises(ValueError, match="only by async LLMClient"):
+        SyncLLMClient("http://test", "k", max_concurrency=value)
+
+
 class TestSyncChat:
     def test_refusal_configuration_is_available_on_sync_client(self) -> None:
         client = SyncLLMClient(
