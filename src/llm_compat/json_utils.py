@@ -21,8 +21,11 @@ def parse_json(raw: str) -> Any:
     if fence_match:
         text = fence_match.group(1).strip()
 
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"Non-standard JSON constant: {value}")
+
     try:
-        return json.loads(text)
+        return json.loads(text, parse_constant=reject_constant)
     except json.JSONDecodeError as e:
         raise ValueError(f"Failed to parse JSON: {e}") from e
 
@@ -39,20 +42,26 @@ def _find_list_field(model_cls: type[BaseModel]) -> str | None:
     return None
 
 
-def _clean_schema_for_strict(schema: dict[str, Any]) -> dict[str, Any]:
+def _clean_schema_for_strict(schema: dict[str, Any], path: str = "$") -> dict[str, Any]:
     schema.pop("title", None)
-    if schema.get("type") == "object":
+    schema.pop("default", None)
+    properties = schema.get("properties")
+    if schema.get("type") == "object" or properties is not None:
+        additional = schema.get("additionalProperties", False)
+        if additional is not False or (properties is None and schema.get("additionalProperties") is not False):
+            raise ValueError(f"unsupported_strict_schema: dynamic object at {path}")
         schema["additionalProperties"] = False
-    if "properties" in schema:
-        for prop in schema["properties"].values():
-            if isinstance(prop, dict):
-                _clean_schema_for_strict(prop)
-    if "items" in schema and isinstance(schema["items"], dict):
-        _clean_schema_for_strict(schema["items"])
-    if "$defs" in schema:
-        for defn in schema["$defs"].values():
-            if isinstance(defn, dict):
-                _clean_schema_for_strict(defn)
+        if properties is not None:
+            schema["required"] = list(dict.fromkeys([*schema.get("required", []), *properties]))
+            for name, prop in properties.items():
+                _clean_schema_for_strict(prop, f"{path}.{name}")
+    if isinstance(schema.get("items"), dict):
+        _clean_schema_for_strict(schema["items"], f"{path}[]")
+    for name, definition in schema.get("$defs", {}).items():
+        _clean_schema_for_strict(definition, f"{path}.$defs.{name}")
+    for keyword in ("anyOf", "oneOf", "allOf"):
+        for index, branch in enumerate(schema.get(keyword, [])):
+            _clean_schema_for_strict(branch, f"{path}.{keyword}[{index}]")
     return schema
 
 
