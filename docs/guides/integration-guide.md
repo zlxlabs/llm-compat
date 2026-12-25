@@ -733,7 +733,7 @@ class LLMClient:
 | `on_all_refused` | `Literal["raise", "return_best"]` | `"return_best"` | 链耗尽时救援推断层最佳候选或抛错 |
 | `sensitive_detector` | `SensitiveDetector` | `None` | 前置敏感词检测器（手动词库） |
 | `sensitive_words_url` | `str \| list[str]` | `None` | 从 URL 加载敏感词（纯文本格式） |
-| `max_concurrency` | `int` | `None` | 最大并发数 |
+| `max_concurrency` | `int` | `None` | 仅限制非流式请求的最大并发数，不限制流式并发 |
 | `on_success` | `(str, int) → None` | `None` | 成功回调 (model, latency_ms) |
 | `on_error` | `(str, Exception) → None` | `None` | 错误回调 (model, error) |
 | `pre_request` | `(str) → bool` | `None` | 请求前置检查，返回 False 跳过 |

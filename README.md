@@ -23,7 +23,7 @@ llm-compat 统一处理这些差异，业务代码只需改配置不改代码。
 | **调用轨迹** | 成功和失败共享不可变 `CallTrace`，区分路由决策、真实模型尝试与终态 |
 | **Provider 翻译** | reasoning_effort 跨 11 个 provider 族自动翻译 |
 | **智能重试** | 指数退避 + jitter，错误分类（可重试/致命/超时） |
-| **并发控制** | `max_concurrency` 参数，防止打爆 API |
+| **并发控制** | `max_concurrency` 仅限制非流式请求；不限制流式并发 |
 | **生命周期 Hook** | `on_success` / `on_error` / `pre_request`，可接入熔断器 |
 | **敏感词预检** | `sensitive_words_url` / `sensitive_detector` 发送前检测，命中后可跳过主模型 |
 

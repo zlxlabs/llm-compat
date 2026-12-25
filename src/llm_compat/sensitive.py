@@ -48,6 +48,4 @@ class SensitiveDetector:
         if not text or not self._words:
             return []
         text_lower = text.lower()
-        if self._automaton is not None:
-            return list({word for _, word in self._automaton.iter(text_lower)})
-        return [w for w in self._words if w.lower() in text_lower]
+        return list(dict.fromkeys(w for w in self._words if w.lower() in text_lower))

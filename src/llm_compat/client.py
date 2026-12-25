@@ -85,9 +85,9 @@ async def _iterate_sse_stream(
                     tail_budget -= max(0.0, time.monotonic() - wait_start)
             if line is None:
                 return
-            if not line.startswith("data: "):
+            if not line.startswith("data:"):
                 continue
-            data_str = line[6:].strip()
+            data_str = line[5:].strip()
             if data_str == "[DONE]":
                 return
             try:
@@ -347,6 +347,13 @@ class LLMClient(BaseClient):
         import uuid
 
         request_id = uuid.uuid4().hex[:8]
+        extra_body = extra.get("extra_body")
+        if (isinstance(extra.get("n"), int) and extra["n"] > 1) or (
+            isinstance(extra_body, dict)
+            and isinstance(extra_body.get("n"), int)
+            and extra_body["n"] > 1
+        ):
+            raise ValueError("stream_n_unsupported: chat_stream 不支持 n > 1")
         extra = self._filter_direct_extra(extra)
         payload = self._build_payload(model, messages, reasoning_effort, stream=True, **extra)
         self._log_single_chat(payload, request_id, messages)
