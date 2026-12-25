@@ -73,8 +73,19 @@ def _complete_probe(
     return probe_caps.ModelProbe(
         model="deepseek-v4-flash",
         family="deepseek",
+        matched=True,
         control=control or _observation(reasoning_tokens=12),
         outcomes=tuple(outcomes),
+    )
+
+
+def _render(probe: probe_caps.ModelProbe) -> str:
+    return probe_caps.render_report(
+        probe_caps.ProbeReport(
+            target_host="127.0.0.1",
+            model_probes=(probe,),
+            generated_at="test",
+        )
     )
 
 
@@ -96,13 +107,13 @@ class TestThreeStateMatrix:
     def test_200_control_positive_and_target_zero_is_supported_and_generates_caps(self) -> None:
         probe = _complete_probe()
         outcome = probe.outcomes[0]
+        rendered = _render(probe)
 
         assert outcome.state == "supported"
         assert outcome.thinking_disabled is True
-        candidate = probe_caps._caps_fragment(probe)
-        assert candidate is not None
-        assert '"disable_mode": "native"' in candidate[0]
-        assert '"efforts": frozenset({' in candidate[0]
+        assert "```python" not in rendered
+        assert '"deepseek": {' not in rendered
+        assert "## 可复制的 caps 片段" not in rendered
 
     def test_200_control_positive_and_target_positive_is_supported_not_unsupported(self) -> None:
         outcome = _classify(
@@ -121,9 +132,11 @@ class TestThreeStateMatrix:
             probe_caps.PROBE_FIELDS[0],
             control=_observation(reasoning_tokens=0),
         )
+        rendered = _render(probe)
 
         assert outcome.state == "inconclusive"
-        assert probe_caps._caps_fragment(probe) is None
+        assert "```python" not in rendered
+        assert '"deepseek": {' not in rendered
 
     def test_200_without_reasoning_tokens_is_inconclusive_and_no_caps_fragment(self) -> None:
         missing = _observation(reasoning_tokens=None)
@@ -135,7 +148,9 @@ class TestThreeStateMatrix:
 
         assert outcome.state == "inconclusive"
         incomplete = _complete_probe(replacement={outcome.field: outcome})
-        assert probe_caps._caps_fragment(incomplete) is None
+        rendered = _render(incomplete)
+        assert "```python" not in rendered
+        assert '"deepseek": {' not in rendered
 
     def test_400_explicit_field_error_is_unsupported_and_safe_for_caps(self) -> None:
         unsupported = _classify(
@@ -147,9 +162,9 @@ class TestThreeStateMatrix:
         assert unsupported.state == "unsupported"
         assert unsupported.thinking_disabled is None
         complete = _complete_probe(replacement={unsupported.field: unsupported})
-        candidate = probe_caps._caps_fragment(complete)
-        assert candidate is not None
-        assert '"minimal"' not in candidate[0]
+        rendered = _render(complete)
+        assert "```python" not in rendered
+        assert '"deepseek": {' not in rendered
 
     def test_400_other_error_is_inconclusive_and_no_caps_fragment(self) -> None:
         outcome = _classify(
@@ -160,7 +175,9 @@ class TestThreeStateMatrix:
 
         assert outcome.state == "inconclusive"
         incomplete = _complete_probe(replacement={outcome.field: outcome})
-        assert probe_caps._caps_fragment(incomplete) is None
+        rendered = _render(incomplete)
+        assert "```python" not in rendered
+        assert '"deepseek": {' not in rendered
 
     def test_inconsistent_repeated_zero_evidence_is_inconclusive(self) -> None:
         outcome = _classify(
@@ -311,7 +328,9 @@ class TestCredentialsAndRequests:
         assert "https://private-gateway.example/v1" not in output
         assert secret not in output
         assert "| `deepseek` |" in output
-        assert '"deepseek": {' in output
+        assert "| `true` |" in output
+        assert '"deepseek": {' not in output
+        assert "```python" not in output
         assert "ProviderDetection" not in output
         requests = httpx_mock.get_requests()
         assert requests[0].headers["authorization"] == f"Bearer {secret}"
@@ -425,5 +444,103 @@ def test_report_has_no_caps_fragment_when_all_cells_are_inconclusive() -> None:
 
     assert report.has_inconclusive is True
     assert "全部格子" not in rendered
-    assert "没有生成任何 caps 片段" in rendered
+    assert "## 可复制的 caps 片段" not in rendered
     assert "```python" not in rendered
+    assert '"deepseek": {' not in rendered
+
+
+def test_unknown_model_report_keeps_matched_false_without_openai_fragment() -> None:
+    probe = probe_caps.ModelProbe(
+        model="qwen3-max",
+        family="openai",
+        matched=False,
+        control=_observation(reasoning_tokens=12),
+        outcomes=_complete_probe().outcomes,
+    )
+    rendered = _render(probe)
+
+    assert "| `qwen3-max` | `openai` | `false` |" in rendered
+    assert "`matched=false`" in rendered
+    assert '"openai": {' not in rendered
+    assert "```python" not in rendered
+    assert "## 可复制的 caps 片段" not in rendered
+
+
+def test_same_family_conflict_is_reported_without_shared_fragment() -> None:
+    first = _complete_probe()
+    unsupported = _classify(
+        probe_caps.PROBE_FIELDS[0],
+        first=_observation(status_code=400, reasoning_tokens=None, field_error=True),
+        second=_observation(status_code=400, reasoning_tokens=None, field_error=True),
+    )
+    second = probe_caps.ModelProbe(
+        model="deepseek-v4-pro",
+        family="deepseek",
+        matched=True,
+        control=_observation(reasoning_tokens=12),
+        outcomes=_complete_probe(replacement={unsupported.field: unsupported}).outcomes,
+    )
+    rendered = probe_caps.render_report(
+        probe_caps.ProbeReport(
+            target_host="127.0.0.1",
+            model_probes=(first, second),
+            generated_at="test",
+        )
+    )
+
+    assert "| `deepseek-v4-flash` | `deepseek` | `true` |" in rendered
+    assert "| `deepseek-v4-pro` | `deepseek` | `true` |" in rendered
+    assert "观测结果不一致" in rendered
+    assert "```python" not in rendered
+    assert '"deepseek": {' not in rendered
+
+
+def _invalid_success_observation(body: dict) -> probe_caps.RequestObservation:
+    return probe_caps._response_observation(
+        httpx.Response(200, json=body),
+        probe_caps.PROBE_FIELDS[0],
+    )
+
+
+def test_content_filter_refusal_and_empty_200_are_inconclusive() -> None:
+    field = probe_caps.PROBE_FIELDS[0]
+    cases = (
+        {
+            "choices": [
+                {
+                    "finish_reason": "content_filter",
+                    "message": {"role": "assistant", "content": None},
+                }
+            ],
+            "usage": {"completion_tokens_details": {"reasoning_tokens": 0}},
+        },
+        {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "refusal": "I cannot help with that.",
+                    },
+                }
+            ],
+            "usage": {"completion_tokens_details": {"reasoning_tokens": 0}},
+        },
+        {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": ""},
+                }
+            ],
+            "usage": {"completion_tokens_details": {"reasoning_tokens": 0}},
+        },
+    )
+    for body in cases:
+        observation = _invalid_success_observation(body)
+        outcome = _classify(field, first=observation, second=observation)
+        assert observation.status_code == 200
+        assert observation.error_kind in {"content_filter", "refusal", "no_valid_output"}
+        assert outcome.state == "inconclusive"
+        assert outcome.thinking_disabled is None

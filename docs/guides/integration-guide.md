@@ -440,7 +440,7 @@ client = LLMClient(
 client = LLMClient(..., max_concurrency=30)
 ```
 
-内部 `asyncio.Semaphore`，不设则不限制。
+内部 `asyncio.Semaphore`，不设则不限制。该限额只作用于非流式请求（`chat()` / `chat_json()` 等），不限制 `chat_stream()` 的并发。
 
 ### 生命周期 Hook
 

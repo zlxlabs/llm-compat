@@ -153,9 +153,10 @@ _DEFAULT_CAPS: dict[str, Any] = {
 
 # These defaults serve different fallback semantics and must stay separate.
 # _DEFAULT_CAPS describes a completely unknown family, preserving the base
-# behavior for that path. Custom providers may register partial caps, and the
-# defaults below must match the former caps.get(key, default) fallbacks at each
-# call site; in particular, json_mode historically fell back to json_object.
+# behavior for that path. Public register_provider() requires either a complete
+# caps snapshot (all required keys) or omitted caps (pattern only). The partial
+# defaults below only fill keys if someone bypasses registration and mutates
+# _FAMILY_CAPABILITIES directly; json_mode historically fell back to json_object.
 _PARTIAL_CAPS_DEFAULTS: dict[str, Any] = {
     "disable_mode": "na",
     "efforts": frozenset(),

@@ -47,6 +47,10 @@ class TestSensitiveDetector:
         assert "违禁" in matched
         assert "正常" not in matched
 
+    def test_detect_preserves_word_list_order_and_deduplicates(self):
+        detector = SensitiveDetector(words=["a", "a", "b"])
+        assert detector.detect("a b") == ["a", "b"]
+
     def test_words_property(self):
         detector = SensitiveDetector(words=["词1", "词2"])
         assert detector.words == ["词1", "词2"]

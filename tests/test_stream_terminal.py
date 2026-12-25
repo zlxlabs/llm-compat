@@ -37,6 +37,22 @@ async def test_stream_exposes_finish_reason_and_skips_usage_chunks(
     assert stream.finish_reason == "stop"
 
 
+async def test_stream_accepts_sse_data_prefix_without_space(
+    httpx_mock: HTTPXMock,
+) -> None:
+    _stream_response(
+        b'data:{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+        b"data:[DONE]\n\n",
+        httpx_mock,
+    )
+    async with LLMClient(base_url="http://test/v1", api_key="sk-test") as client:
+        stream = client.chat_stream("gpt-4o", [{"role": "user", "content": "hi"}])
+        chunks = [chunk async for chunk in stream]
+
+    assert chunks == ["ok"]
+    assert stream.finish_reason == "stop"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finish_reason", ["length", "content_filter"])
 async def test_non_stop_finish_reasons_are_exposed_without_error(

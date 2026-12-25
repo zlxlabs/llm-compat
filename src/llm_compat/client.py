@@ -348,10 +348,16 @@ class LLMClient(BaseClient):
 
         request_id = uuid.uuid4().hex[:8]
         extra_body = extra.get("extra_body")
-        if (isinstance(extra.get("n"), int) and extra["n"] > 1) or (
-            isinstance(extra_body, dict)
-            and isinstance(extra_body.get("n"), int)
-            and extra_body["n"] > 1
+        n_value = extra.get("n")
+        body_n = extra_body.get("n") if isinstance(extra_body, dict) else None
+        if (
+            isinstance(n_value, int)
+            and not isinstance(n_value, bool)
+            and n_value > 1
+        ) or (
+            isinstance(body_n, int)
+            and not isinstance(body_n, bool)
+            and body_n > 1
         ):
             raise ValueError("stream_n_unsupported: chat_stream 不支持 n > 1")
         extra = self._filter_direct_extra(extra)

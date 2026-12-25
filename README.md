@@ -81,9 +81,9 @@ except LLMCallError as error:
 ## Provider caps 探针
 
 `scripts/probe_caps.py` 会对指定模型发送不带字段的对照请求，以及每种
-`reasoning_effort` / `thinking` 变体各 2 次采样，输出 Markdown 矩阵和人工审阅用的 caps
-片段。它只读取环境变量中的 `LLM_API_KEY`，不会接受命令行 key，也不会修改
-`src/llm_compat/providers.py`。
+`reasoning_effort` / `thinking` 变体各 2 次采样，输出逐模型 Markdown 矩阵、真实
+`matched` 状态和同族冲突提示。它不会从单模型样本外推可复制的共享族配置。脚本只读取环境变量中的
+`LLM_API_KEY`，不会接受命令行 key，也不会修改 `src/llm_compat/providers.py`。
 
 ```bash
 export LLM_API_KEY='从环境变量或 .env 安全注入的 key'
@@ -94,10 +94,10 @@ uv run python scripts/probe_caps.py \
   > probe-report.md
 ```
 
-报告中的每个格子都是 `supported`、`unsupported` 或 `inconclusive`。只有 HTTP 结果、重复
-采样和 `reasoning_tokens` 对照证据都充分时才会给出 caps 片段；`inconclusive` 会使对应
-模型不生成片段并令进程以非 0 退出，方便修复网络或重跑。默认并发上限为 2，启动请求间隔
-为 0.5 秒，429/5xx/超时/网络错误最多额外重试 2 次；可用 `--delay 0` 加速本地 mock 测试。
+报告中的每个格子都是 `supported`、`unsupported` 或 `inconclusive`。`content_filter`、
+拒答或无有效输出的 HTTP 200 也记为 `inconclusive`。任一格子为 `inconclusive` 时进程
+以非 0 退出，方便修复网络或重跑。默认并发上限为 2，启动请求间隔为 0.5 秒，
+429/5xx/超时/网络错误最多额外重试 2 次；可用 `--delay 0` 加速本地 mock 测试。
 
 `requested_model` 是调用方请求的模型；被预检跳过的模型只出现在
 `route_decisions`；真正发出请求的模型才出现在 `model_attempts`；`final_model`
