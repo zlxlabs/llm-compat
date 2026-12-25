@@ -111,7 +111,7 @@
 2. JSON 的 `{"words": [...]}` 格式对于简单词表来说过于复杂
 3. 考虑过自动探测（JSON/纯文本），但增加复杂度且两种格式长期共存不利于维护
 
-**决定**: 完全切换为纯文本格式（每行一词，`#` 注释，空行忽略）。Breaking change，但格式更简单通用。Collector 新增 `/words.txt` 端点返回纯文本，保留 `/words` JSON 端点供 `_collector.py` 的 hash 增量更新使用。
+**决定**: 完全切换为纯文本格式（每行一词，`#` 注释，空行忽略）。Breaking change，但格式更简单通用。当时 Collector 新增 `/words.txt` 端点返回纯文本；该 sidecar 已退役，现行消费方仍按同一纯文本格式加载 `sensitive_words_url` / `refusal_keywords_url`。
 
 ---
 
@@ -270,3 +270,11 @@ for model in sorted(set(configured_model_names)):
     if not detection.matched:
         print(f"UNKNOWN: {model!r} -> fallback family={detection.family!r}")
 ```
+
+---
+
+## 2026-12-25: 退役 Collector sidecar 与上报链
+
+**问题**: Collector 线上词表 0 条、长期无真实上报，下游项目未启用；继续保留会让文档把输入敏感词表误配给输出 `refusal_keywords_url`。
+
+**决定**: 删除 `collector/` 子项目、镜像发布工作流、`_collector.py` 以及 `collector_url` / `collector_project` / `collector_api_key`。保留 `sensitive_words_url`、`refusal_keywords_url`、敏感词预检与拒答检测/证据。两条 URL 词表独立配置，不得把输入敏感词表接到输出拒答关键词。

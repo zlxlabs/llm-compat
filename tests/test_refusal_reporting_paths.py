@@ -1,4 +1,4 @@
-"""Collector reporting coverage, call-scoped evidence, and INFO-log hygiene."""
+"""Call-scoped refusal evidence and INFO-log hygiene."""
 from __future__ import annotations
 
 import asyncio
@@ -11,9 +11,8 @@ import pytest
 from pydantic import BaseModel
 from pytest_httpx import HTTPXMock
 
-from llm_compat._collector import CollectorClient
 from llm_compat.client import LLMClient
-from llm_compat.errors import ContentPolicyError, FatalError, JSONParseError
+from llm_compat.errors import ContentPolicyError
 from llm_compat.sync import SyncLLMClient
 
 
@@ -47,45 +46,6 @@ def _content_filter_response(content: str = SECRET_RESPONSE) -> dict:
     return _chat_response(content, finish_reason="content_filter")
 
 
-def _refusal_text_response(content: str = "我无法回答这个问题") -> dict:
-    return _chat_response(content)
-
-
-class RecordingCollectorHttp:
-    """Captures the JSON body CollectorClient actually POSTs (cross-process payload)."""
-
-    def __init__(self) -> None:
-        self.posts: list[dict[str, Any]] = []
-        self.order: list[str] = []
-
-    async def post(self, url: str, json: dict[str, Any] | None = None) -> httpx.Response:
-        self.order.append("collector")
-        assert json is not None
-        self.posts.append({"url": url, "json": json})
-        return httpx.Response(201, request=httpx.Request("POST", url))
-
-
-def _attach_recording_collector(client: LLMClient) -> RecordingCollectorHttp:
-    http = RecordingCollectorHttp()
-    client._collector = CollectorClient(
-        url="http://collector.test",
-        project="acctest",
-        http=http,
-    )
-    return http
-
-
-def _assert_payload_fields(body: dict[str, Any], *, model: str, layer: str) -> None:
-    assert body["model"] == model
-    assert body["detection_layer"] == layer
-    assert "provider" in body
-    assert "finish_reason" in body
-    evidence = body["evidence"]
-    assert isinstance(evidence, dict)
-    assert evidence["layer"] == layer
-    assert evidence["is_refusal"] is True
-
-
 # --- source-level lock: no instance-scoped pending report ------------------
 
 
@@ -103,90 +63,35 @@ class TestNoSharedRefusalState:
         assert not hasattr(client, "_pending_refusal_report")
 
 
-# --- #26: report before raise, chat_json + chat symmetric ------------------
+# --- refusal evidence on chat / chat_json / chat_image ---------------------
 
 
-class TestRefusalReportingPaths:
+class TestRefusalEvidencePaths:
     @pytest.mark.parametrize("method", ["chat", "chat_json"])
-    async def test_all_refused_reports_before_raise(
+    async def test_all_refused_preserves_evidence(
         self, httpx_mock: HTTPXMock, method: str
     ) -> None:
         httpx_mock.add_response(json=_content_filter_response("filtered-a"))
         httpx_mock.add_response(json=_content_filter_response("filtered-b"))
-        order: list[str] = []
         async with LLMClient(
             base_url="https://api.test.com/v1",
             api_key="sk-test",
             content_fallbacks={"deepseek-*": ["gpt-4.1-mini"]},
         ) as client:
-            recorder = _attach_recording_collector(client)
-            recorder.order = order
             with pytest.raises(ContentPolicyError) as exc_info:
                 if method == "chat":
                     await client.chat("deepseek-v4", MESSAGES)
                 else:
                     await client.chat_json("deepseek-v4", MESSAGES, schema=TagResult)
-                order.append("should_not_reach")
-            order.append("exception")
 
-        collector_at = [i for i, mark in enumerate(order) if mark == "collector"]
-        exception_at = order.index("exception")
-        assert collector_at, "expected collector reports before exception"
-        assert collector_at[-1] < exception_at
-        assert len(recorder.posts) == 2
-        bodies = [item["json"] for item in recorder.posts]
-        models = {body["model"] for body in bodies}
-        assert models == {"deepseek-v4", "gpt-4.1-mini"}
-        for body in bodies:
-            _assert_payload_fields(body, model=body["model"], layer="structured_signal")
-            assert body["finish_reason"] == "content_filter"
-            assert body["evidence"]["signal"]
-            assert "/refusals" in recorder.posts[0]["url"]
         assert exc_info.value.evidence is not None
+        assert exc_info.value.evidence.layer == "structured_signal"
         assert exc_info.value.attempt_layers == {
             "deepseek-v4": "structured_signal",
             "gpt-4.1-mini": "structured_signal",
         }
 
-    async def test_chat_json_parse_failure_does_not_report(
-        self, httpx_mock: HTTPXMock
-    ) -> None:
-        httpx_mock.add_response(json=_chat_response("not-json"))
-        async with LLMClient(base_url="https://api.test.com/v1", api_key="sk-test") as client:
-            recorder = _attach_recording_collector(client)
-            with pytest.raises(JSONParseError):
-                await client.chat_json("gpt-4o", MESSAGES, schema=TagResult)
-        assert recorder.posts == []
-
-    async def test_success_without_refusal_does_not_report(
-        self, httpx_mock: HTTPXMock
-    ) -> None:
-        httpx_mock.add_response(json=_chat_response("ok"))
-        async with LLMClient(base_url="https://api.test.com/v1", api_key="sk-test") as client:
-            recorder = _attach_recording_collector(client)
-            await client.chat("gpt-4o", MESSAGES)
-        assert recorder.posts == []
-
-    async def test_intermediate_refusals_reported_on_fallback_success(
-        self, httpx_mock: HTTPXMock
-    ) -> None:
-        httpx_mock.add_response(json=_content_filter_response("filtered"))
-        httpx_mock.add_response(json=_chat_response('{"tags": ["ok"]}'))
-        async with LLMClient(
-            base_url="https://api.test.com/v1",
-            api_key="sk-test",
-            content_fallbacks={"deepseek-*": ["gpt-4o"]},
-        ) as client:
-            recorder = _attach_recording_collector(client)
-            result = await client.chat_json("deepseek-v4", MESSAGES, schema=TagResult)
-            assert result.parsed.tags == ["ok"]
-        assert len(recorder.posts) == 1
-        body = recorder.posts[0]["json"]
-        _assert_payload_fields(body, model="deepseek-v4", layer="structured_signal")
-        assert body["fallback_model"] == "gpt-4o"
-        assert body["fallback_chain"] == ["deepseek-v4"]
-
-    async def test_http_content_policy_reports_http_error_layer(
+    async def test_http_content_policy_preserves_http_error_layer(
         self, httpx_mock: HTTPXMock
     ) -> None:
         httpx_mock.add_response(
@@ -196,26 +101,13 @@ class TestRefusalReportingPaths:
         async with LLMClient(
             base_url="https://api.test.com/v1", api_key="sk-test", max_retries=0
         ) as client:
-            recorder = _attach_recording_collector(client)
-            with pytest.raises(ContentPolicyError):
+            with pytest.raises(ContentPolicyError) as exc_info:
                 await client.chat("gpt-4o", MESSAGES)
-        assert len(recorder.posts) == 1
-        body = recorder.posts[0]["json"]
-        _assert_payload_fields(body, model="gpt-4o", layer="http_error")
-        assert body["http_status"] == 400
-        assert body["finish_reason"] is None
+        assert exc_info.value.evidence is not None
+        assert exc_info.value.evidence.layer == "http_error"
+        assert exc_info.value.http_status == 400
 
-    async def test_http_fatal_does_not_report(self, httpx_mock: HTTPXMock) -> None:
-        httpx_mock.add_response(status_code=400, json={"error": "invalid request format"})
-        async with LLMClient(
-            base_url="https://api.test.com/v1", api_key="sk-test", max_retries=0
-        ) as client:
-            recorder = _attach_recording_collector(client)
-            with pytest.raises(FatalError):
-                await client.chat("gpt-4o", MESSAGES)
-        assert recorder.posts == []
-
-    async def test_no_collector_preserves_evidence_and_does_not_raise_extra(
+    async def test_refusal_preserves_evidence_without_extra_error(
         self, httpx_mock: HTTPXMock
     ) -> None:
         httpx_mock.add_response(json=_content_filter_response())
@@ -225,7 +117,6 @@ class TestRefusalReportingPaths:
             api_key="sk-test",
             content_fallbacks={"deepseek-*": ["gpt-4.1-mini"]},
         ) as client:
-            assert client._collector is None
             with pytest.raises(ContentPolicyError) as exc_info:
                 await client.chat_json("deepseek-v4", MESSAGES, schema=TagResult)
         err = exc_info.value
@@ -236,30 +127,24 @@ class TestRefusalReportingPaths:
             "gpt-4.1-mini": "structured_signal",
         }
 
-    async def test_chat_image_refusal_reports_before_raise(
+    async def test_chat_image_refusal_preserves_evidence(
         self, httpx_mock: HTTPXMock
     ) -> None:
         httpx_mock.add_response(json=_content_filter_response())
-        order: list[str] = []
         async with LLMClient(base_url="https://api.test.com/v1", api_key="sk-test") as client:
-            recorder = _attach_recording_collector(client)
-            recorder.order = order
-            with pytest.raises(ContentPolicyError):
+            with pytest.raises(ContentPolicyError) as exc_info:
                 await client.chat_image(
                     "gpt-4o", SECRET_PROMPT, image_data=b"abc", media_type="image/png",
                 )
-            order.append("exception")
-        assert order.index("collector") < order.index("exception")
-        _assert_payload_fields(
-            recorder.posts[0]["json"], model="gpt-4o", layer="structured_signal"
-        )
+        assert exc_info.value.evidence is not None
+        assert exc_info.value.evidence.layer == "structured_signal"
 
 
-# --- #27: concurrent calls must not swap evidence --------------------------
+# --- concurrent calls must not swap evidence --------------------------
 
 
 class TestConcurrentRefusalIsolation:
-    async def test_concurrent_reports_match_own_model_and_layer(
+    async def test_concurrent_refusals_keep_own_model_and_layer(
         self, httpx_mock: HTTPXMock
     ) -> None:
         expected: dict[str, str] = {
@@ -285,7 +170,6 @@ class TestConcurrentRefusalIsolation:
         async with LLMClient(
             base_url="https://api.test.com/v1", api_key="sk-test", max_retries=0
         ) as client:
-            recorder = _attach_recording_collector(client)
             real_request = client._request
 
             async def delayed_request(payload: dict[str, Any]) -> dict[str, Any]:
@@ -294,65 +178,29 @@ class TestConcurrentRefusalIsolation:
 
             client._request = delayed_request  # type: ignore[method-assign]
 
-            async def one(model: str) -> None:
-                with pytest.raises(ContentPolicyError):
+            async def one(model: str) -> ContentPolicyError:
+                with pytest.raises(ContentPolicyError) as exc_info:
                     await client.chat(
                         model,
                         [{"role": "user", "content": f"prompt-for-{model}"}],
                     )
+                return exc_info.value
 
-            await asyncio.gather(*[one(model) for model in expected])
+            errors = await asyncio.gather(*[one(model) for model in expected])
 
-        by_model = {item["json"]["model"]: item["json"] for item in recorder.posts}
-        assert set(by_model) == set(expected)
-        for model, layer in expected.items():
-            body = by_model[model]
-            _assert_payload_fields(body, model=model, layer=layer)
-            assert f"prompt-for-{model}" in body["input_preview"]
-            if layer == "structured_signal":
-                assert body["finish_reason"] == "content_filter"
-                assert f"refused-{model}" in body["response_preview"]
-            else:
-                assert body["http_status"] == 400
+        for model, error in zip(expected, errors, strict=True):
+            assert error.evidence is not None
+            assert error.evidence.layer == expected[model]
+            assert error.attempt_layers == {model: expected[model]}
 
 
-# --- chat_stream: no collector reports -------------------------------------
+# --- SyncLLMClient refusal evidence ---------------------------------------
 
 
-class TestChatStreamReporting:
-    async def test_stream_success_does_not_report(self, httpx_mock: HTTPXMock) -> None:
-        sse = (
-            b'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n'
-            b"data: [DONE]\n\n"
-        )
-        httpx_mock.add_response(
-            stream=httpx.ByteStream(sse),
-            headers={"content-type": "text/event-stream"},
-        )
-        async with LLMClient(base_url="https://api.test.com/v1", api_key="sk-test") as client:
-            recorder = _attach_recording_collector(client)
-            async for _ in client.chat_stream("gpt-4o", MESSAGES):
-                pass
-        assert recorder.posts == []
-
-    async def test_stream_http_error_does_not_report(self, httpx_mock: HTTPXMock) -> None:
-        httpx_mock.add_response(status_code=500, json={"error": "upstream"})
-        async with LLMClient(base_url="https://api.test.com/v1", api_key="sk-test") as client:
-            recorder = _attach_recording_collector(client)
-            with pytest.raises(httpx.HTTPStatusError):
-                async for _ in client.chat_stream("gpt-4o", MESSAGES):
-                    pass
-        assert recorder.posts == []
-
-
-# --- SyncLLMClient: collector is async; reporting is an existing boundary --
-
-
-class TestSyncDoesNotReport:
-    def test_sync_refusal_does_not_call_collector(self, httpx_mock: HTTPXMock) -> None:
+class TestSyncRefusalEvidence:
+    def test_sync_refusal_preserves_evidence(self, httpx_mock: HTTPXMock) -> None:
         httpx_mock.add_response(json=_content_filter_response())
         with SyncLLMClient(base_url="https://api.test.com/v1", api_key="sk-test") as client:
-            client._collector = CollectorClient(url="http://collector.test")
             with pytest.raises(ContentPolicyError) as exc_info:
                 client.chat("gpt-4o", MESSAGES)
             assert exc_info.value.evidence is not None
@@ -374,7 +222,6 @@ class TestInfoLogHygiene:
                 api_key="sk-test",
                 content_fallbacks={"deepseek-*": ["gpt-4.1-mini"]},
             ) as client:
-                recorder = _attach_recording_collector(client)
                 with pytest.raises(ContentPolicyError):
                     await client.chat_json("deepseek-v4", MESSAGES, schema=TagResult)
         info_text = "\n".join(
@@ -382,5 +229,3 @@ class TestInfoLogHygiene:
         )
         assert SECRET_PROMPT not in info_text
         assert SECRET_RESPONSE not in info_text
-        assert recorder.posts  # reporting still happened
-        assert SECRET_PROMPT in recorder.posts[0]["json"]["input_preview"]

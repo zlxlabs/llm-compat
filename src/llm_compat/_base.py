@@ -7,13 +7,12 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Generator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
 
 import httpx
 from pydantic import BaseModel
 
-from ._collector import CollectorClient
 from ._compat import normalize_reasoning_effort
 from ._keyword_cache import get_cache_version, get_cached_keywords
 from ._messages import _message_text
@@ -144,18 +143,6 @@ class _ChatResponse:
     error: Exception | None = None
 
 
-@dataclass
-class _CallSideEffects:
-    """Call-scoped refusal evidence destined for collector reporting.
-
-    Created at the start of each public chat/chat_json invocation and passed
-    down the orchestrator. Never stored on the client instance — concurrent
-    calls must not share this container.
-    """
-
-    refusal_reports: list[dict[str, Any]] = field(default_factory=list)
-
-
 class BaseClient:
     def __init__(
         self,
@@ -177,9 +164,6 @@ class BaseClient:
         on_all_refused: Literal["raise", "return_best"] = "return_best",
         sensitive_detector: SensitiveDetector | None = None,
         sensitive_words_url: str | list[str] | None = None,
-        collector_url: str | None = None,
-        collector_project: str = "",
-        collector_api_key: str = "",
         max_concurrency: int | None = None,
         on_success: Callable[[str, int], None] | None = None,
         on_error: Callable[[str, Exception], None] | None = None,
@@ -223,11 +207,6 @@ class BaseClient:
             if sensitive_detector:
                 self._sensitive_manual_words = sensitive_detector.words
                 self._sensitive_detector = None
-        self._collector: CollectorClient | None = None
-        if collector_url:
-            self._collector = CollectorClient(
-                url=collector_url, project=collector_project, api_key=collector_api_key,
-            )
         self._max_concurrency = max_concurrency
         self._semaphore: Any = None
         self._on_success = on_success
@@ -245,36 +224,6 @@ class BaseClient:
 
     def _record_terminal_error(self, model: str, error: Exception) -> None:
         self.stats.record_error(model=model, error_type=type(error).__name__)
-
-    def _note_refusal_report(
-        self,
-        effects: _CallSideEffects,
-        *,
-        model: str,
-        provider: str,
-        request_id: str,
-        messages: list[dict[str, Any]],
-        detection_layer: str,
-        evidence: RefusalEvidence,
-        http_status: int | None,
-        finish_reason: str | None,
-        response_preview: str,
-    ) -> None:
-        effects.refusal_reports.append(
-            {
-                "model": model,
-                "provider": provider,
-                "request_id": request_id,
-                "messages": messages,
-                "message_count": len(messages),
-                "has_images": self._has_vision_content(messages),
-                "detection_layer": detection_layer,
-                "evidence": evidence.to_dict(),
-                "http_status": http_status,
-                "finish_reason": finish_reason,
-                "response_preview": response_preview[:200],
-            }
-        )
 
     def _get_refusal_keywords(self) -> list[str] | None:
         all_words: set[str] = set()
@@ -594,10 +543,8 @@ class BaseClient:
         attempt_fn: Callable[..., Generator[_ChatRequest, _ChatResponse, ChatResult]],
         parse_candidate: Callable[[str], Any] | None = None,
         reasoning_effort: str | None = None,
-        _call_effects: _CallSideEffects | None = None,
         **extra: Any,
     ) -> Generator[_ChatRequest, _ChatResponse, ChatResult]:
-        effects = _call_effects if _call_effects is not None else _CallSideEffects()
         request_id = uuid.uuid4().hex[:8]
         # Filter before calling _build_payload because ``stream`` is now a named
         # parameter and Python would otherwise bind a caller's **extra value to it.
@@ -807,18 +754,6 @@ class BaseClient:
                         _log_refusal(http_evidence, model=current_model)
                         attempt_layers[current_model] = http_evidence.layer
                         inner.close()
-                        self._note_refusal_report(
-                            effects,
-                            model=current_model,
-                            provider=current_provider,
-                            request_id=request_id,
-                            messages=messages,
-                            detection_layer="http_error",
-                            evidence=http_evidence,
-                            http_status=http_status,
-                            finish_reason=None,
-                            response_preview=str(response.error),
-                        )
                         raise ContentPolicyError(
                             f"Model {current_model} refused the request ({http_evidence.layer})",
                             http_status=http_status,
@@ -903,18 +838,6 @@ class BaseClient:
                                 "latency_ms": attempt_latency_ms,
                                 "evidence": evidence,
                             })
-                            self._note_refusal_report(
-                                effects,
-                                model=current_model,
-                                provider=current_provider,
-                                request_id=request_id,
-                                messages=messages,
-                                detection_layer=evidence.layer,
-                                evidence=evidence,
-                                http_status=None,
-                                finish_reason=choice.get("finish_reason"),
-                                response_preview=last_content,
-                            )
                             raise ContentPolicyError(
                                 f"Model {current_model} refused the request ({evidence.layer})",
                                 evidence=evidence,
@@ -1017,14 +940,12 @@ class BaseClient:
         messages: list[dict[str, Any]],
         *,
         reasoning_effort: str | None = None,
-        _call_effects: _CallSideEffects | None = None,
         **extra: Any,
     ) -> Generator[_ChatRequest, _ChatResponse, ChatResult]:
         return (yield from self._content_fallback_orchestrator(
             model, messages,
             attempt_fn=self._simple_attempt,
             reasoning_effort=reasoning_effort,
-            _call_effects=_call_effects,
             **extra,
         ))
 
@@ -1139,7 +1060,6 @@ class BaseClient:
         self_correction: bool = False,
         max_retries: int = 2,
         reasoning_effort: str | None = None,
-        _call_effects: _CallSideEffects | None = None,
         **extra: Any,
     ) -> Generator[_ChatRequest, _ChatResponse, ChatResult]:
         from functools import partial
@@ -1179,7 +1099,6 @@ class BaseClient:
             attempt_fn=attempt_fn,
             parse_candidate=parse_candidate,
             reasoning_effort=reasoning_effort,
-            _call_effects=_call_effects,
             **extra,
         ))
 

@@ -89,7 +89,7 @@ class TestSensitivePrescan:
         action: str, reason: str, skips: int,
     ) -> None:
         primary = "gpt-4.1-mini"
-        text = "请描述图片。" * 40 + suffix  # Put the keyword past the collector preview limit.
+        text = "请描述图片。" * 40 + suffix  # Put the keyword past a short preview window.
         requests: list[bytes] = []
 
         def handle(request: httpx.Request) -> httpx.Response:
