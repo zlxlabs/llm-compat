@@ -95,6 +95,8 @@ async def _iterate_sse_stream(
                 return
             try:
                 chunk = json.loads(data_str)
+                if not isinstance(chunk, dict):
+                    continue
                 choices = chunk.get("choices", [])
                 if not choices:
                     continue

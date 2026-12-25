@@ -81,3 +81,15 @@ class TestSensitiveDetector:
         monkeypatch.setattr(sensitive, "_HAS_AHOCORASICK", use_automaton)
         detector = SensitiveDetector(words=["foo", "FOO", "foo"])
         assert detector.detect("foo") == ["foo", "FOO"]
+
+    @pytest.mark.parametrize("use_automaton", [False, True])
+    def test_empty_word_is_ignored_on_both_detect_paths(
+        self, monkeypatch: pytest.MonkeyPatch, use_automaton: bool
+    ) -> None:
+        if use_automaton:
+            pytest.importorskip("ahocorasick")
+        monkeypatch.setattr(sensitive, "_HAS_AHOCORASICK", use_automaton)
+        detector = SensitiveDetector(words=["", "foo", "FOO", "foo"])
+        assert detector.contains("clean text") is False
+        assert detector.detect("clean text") == []
+        assert detector.detect("foo") == ["foo", "FOO"]

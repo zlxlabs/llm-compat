@@ -28,6 +28,23 @@ def _stream_response(sse: bytes, httpx_mock: HTTPXMock) -> None:
 
 
 @pytest.mark.asyncio
+async def test_stream_skips_non_object_sse_json_then_yields_later_chunk(
+    httpx_mock: HTTPXMock,
+) -> None:
+    _stream_response(
+        b"data: null\n\n"
+        b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+        b"data: [DONE]\n\n",
+        httpx_mock,
+    )
+    async with LLMClient(base_url="http://test/v1", api_key="sk-test") as client:
+        chunks, stream = await _collect_stream(client)
+
+    assert chunks == ["ok"]
+    assert stream.finish_reason == "stop"
+
+
+@pytest.mark.asyncio
 async def test_stream_accepts_sse_data_line_without_space(httpx_mock: HTTPXMock) -> None:
     _stream_response(
         b'data:{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'

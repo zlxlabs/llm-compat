@@ -14,7 +14,15 @@ except ImportError:
 
 class SensitiveDetector:
     def __init__(self, words: list[str]) -> None:
-        self._words = list(words)
+        self._words = [word for word in words if word]
+        self._lower_to_words: dict[str, list[str]] = {}
+        self._lower_first_index: dict[str, int] = {}
+        for index, word in enumerate(self._words):
+            key = word.lower()
+            bucket = self._lower_to_words.setdefault(key, [])
+            if word not in bucket:
+                bucket.append(word)
+            self._lower_first_index.setdefault(key, index)
         if _HAS_AHOCORASICK and self._words:
             self._automaton = ahocorasick.Automaton()
             for word in self._words:
@@ -50,13 +58,14 @@ class SensitiveDetector:
         text_lower = text.lower()
         if self._automaton is not None:
             matched = {word.lower() for _, word in self._automaton.iter(text_lower)}
-            hits = [word for word in self._words if word.lower() in matched]
-        else:
-            hits = [word for word in self._words if word.lower() in text_lower]
-        unique: list[str] = []
+            unique: list[str] = []
+            for key in sorted(matched, key=self._lower_first_index.__getitem__):
+                unique.extend(self._lower_to_words[key])
+            return unique
+        unique = []
         seen: set[str] = set()
-        for word in hits:
-            if word not in seen:
+        for word in self._words:
+            if word.lower() in text_lower and word not in seen:
                 seen.add(word)
                 unique.append(word)
         return unique
