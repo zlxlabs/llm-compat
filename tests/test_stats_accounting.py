@@ -380,8 +380,8 @@ class TestChatImageAccounting:
 class TestChatStreamAccounting:
     """chat_stream does not go through _extract_result or the orchestrator.
 
-    Verified: it records neither success nor error, and does not report to
-    collector. This card does not add accounting — lock the current behaviour.
+    Verified: it records neither success nor error.
+    This card does not add accounting — lock the current behaviour.
     """
 
     async def test_stream_success_does_not_record(self, httpx_mock: HTTPXMock) -> None:

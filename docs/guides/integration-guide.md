@@ -214,7 +214,7 @@ fallback 切换模型时，`chat_json()` 自动为新模型重新选择 json_mod
 3. **HTTP 错误**：400/403/451/500 且响应体被分类为内容审查错误；它不提供可救援的正文。
 
 每次拒绝判定都产生 `RefusalEvidence`，包含 `layer`、`signal`、命中片段、位置、正文长度和
-`finish_reason`，同时写入 WARNING 日志和 Collector（如果已配置）。
+`finish_reason`，并写入 WARNING 日志。
 
 ### 模态感知
 
@@ -239,7 +239,7 @@ uv add "git+https://github.com/zlxlabs/llm-compat.git[sensitive]"
 client = LLMClient(
     ...,
     content_fallbacks={...},
-    sensitive_words_url="http://llm-compat-collector:8000/words.txt",
+    sensitive_words_url="https://cdn.internal/sensitive-words.txt",
 )
 ```
 
@@ -247,6 +247,7 @@ client = LLMClient(
 - URL 返回纯文本格式：每行一个词，`#` 开头为注释行，空行自动忽略
 - 同进程多实例共享缓存，后台每 5 分钟刷新
 - URL 不可达时保留旧缓存，不影响业务
+- 这是输入侧敏感词表，不要把同一份 URL 配给输出侧 `refusal_keywords_url`
 
 #### 方式二：手动指定词库
 
@@ -267,7 +268,7 @@ client = LLMClient(
 client = LLMClient(
     ...,
     content_fallbacks={...},
-    sensitive_words_url="http://llm-compat-collector:8000/words.txt",
+    sensitive_words_url="https://cdn.internal/sensitive-words.txt",
     sensitive_detector=SensitiveDetector(words=["本地额外词"]),
 )
 ```
@@ -372,7 +373,7 @@ client = LLMClient(
     ...,
     content_fallbacks={...},
     refusal_keywords_url=[
-        "http://llm-compat-collector:8000/words.txt",
+        "https://cdn.internal/refusal-keywords.txt",
         "https://cdn.internal/shared-keywords.txt",
     ],
 )
@@ -514,16 +515,7 @@ stats._refusal_counts      # 各模型拒绝次数 dict
 
 一次逻辑调用（`chat` / `chat_json` / `chat_image` / `chat_images`，含 sync 版）在 `stats` 上恰好留下一条记录：成功记 `success_count`，失败记 `error_count`，且恒有 `total_calls == success_count + error_count`。JSON 解析或 schema 校验失败只记 error，不再先记一条 success。`fallback_count` / `json_parse_failures` 是过程计数，不占用这条「一次调用一条」口径。
 
-`chat_stream()` 不走编排器，当前既不记账也不上报 collector（既有边界，不是漏记）。
-
-### Collector 上报覆盖面
-
-配了 `collector_url` 时，`chat()` / `chat_json()` / `chat_image()` / `chat_images()` 在判定到拒绝后会上报 sidecar：
-
-- 覆盖成功路径里被判拒的中间模型（随后 fallback 或救援成功也上报），以及整链 `ContentPolicyError`、被分类为 `http_error` 的 HTTP 拒绝。
-- 上报发生在异常抛出给调用方**之前**；JSON 解析失败、普通 4xx/5xx/网络错误不上报。
-- 没配 collector 时失败路径不额外报错，`ContentPolicyError.evidence` / `attempt_layers` 仍保留。
-- `SyncLLMClient` 不报送（`CollectorClient.report_refusal` 是异步接口，这是既有边界）。
+`chat_stream()` 不走编排器，当前不记账（既有边界，不是漏记）。
 
 ### 启动校验
 
@@ -649,79 +641,6 @@ register_provider(
 
 ---
 
-## Collector 集成（可选）
-
-Collector 是独立的 Sidecar 服务，跨项目自动收集拒绝事件，人工审核后提取敏感词，闭环回 pre-scan。
-
-```
-项目 A ──┐                                    ┌── 项目 A 加载新词表
-项目 B ──┼── 拒绝事件上报 → Collector → 人工审核 ──┼── 项目 B 加载新词表
-项目 C ──┘                  (SQLite)    加词    └── 项目 C 加载新词表
-```
-
-### 部署
-
-```bash
-docker network create llm-net
-cd collector
-echo "COLLECTOR_API_KEY=your-secret" > .env
-docker compose up -d
-```
-
-`docker-compose.yml` 通过 `env_file: .env` 把 `COLLECTOR_API_KEY` 传入容器。未配置该变量时服务仍会启动（读路由照常下发词表），但三个写路由（`POST /refusals`、`POST /words`、`DELETE /words/{word}`）一律返回 503，响应体说明服务端没有配置 `COLLECTOR_API_KEY`。
-
-### 接入
-
-在 `LLMClient` 中添加三个参数：
-
-```python
-client = LLMClient(
-    ...,
-    content_fallbacks={...},
-    collector_url="http://llm-compat-collector:8000",
-    collector_project="my-project",
-    collector_api_key="your-secret",
-    refusal_keywords_url="http://llm-compat-collector:8000/words.txt",
-    sensitive_words_url="http://llm-compat-collector:8000/words.txt",
-)
-```
-
-项目容器需加入同一 Docker 网络：
-
-```yaml
-networks:
-  llm-net:
-    external: true
-```
-
-Collector 上报失败（含非 2xx）时记录 WARNING 并丢弃该条上报，chat 主路径继续。
-
-### 日常运维
-
-```bash
-curl -s http://localhost:8234/stats | jq          # 查看拒绝统计
-curl -s http://localhost:8234/words | jq          # 查看当前词表
-curl -X POST http://localhost:8234/words \
-  -H 'Authorization: Bearer your-secret' \
-  -H 'Content-Type: application/json' \
-  -d '{"word": "敏感词"}'                          # 加词
-curl -X DELETE http://localhost:8234/words/误报词 \
-  -H 'Authorization: Bearer your-secret'          # 删词
-```
-
-### Collector API
-
-| 端点 | 方法 | 鉴权 | 说明 |
-|------|------|------|------|
-| `/refusals` | POST | 需要 | 上报拒绝事件 |
-| `/words` | GET | 不需要 | 获取当前词表（JSON，含 hash） |
-| `/words.txt` | GET | 不需要 | 获取当前词表（纯文本，每行一词） |
-| `/words` | POST | 需要 | 添加敏感词 |
-| `/words/{word}` | DELETE | 需要 | 删除误报词 |
-| `/stats` | GET | 不需要 | 拒绝统计 |
-
----
-
 ## 迁移指南（已有项目）
 
 如果你的项目已有自建的 LLM 客户端，接入 llm-compat 时可以删除大量重复代码。
@@ -786,7 +705,7 @@ class LLMClient:
 - [ ] 通过 `pre_request`/`on_error`/`on_success` hook 接入熔断器
 - [ ] 更新错误处理为 `FatalError`/`TimeoutError`/`JSONParseError`/`ContentPolicyError`
 - [ ] 可选：添加 `validate_config` 启动校验
-- [ ] 可选：添加 `content_fallbacks` + Collector 集成
+- [ ] 可选：添加 `content_fallbacks`、`sensitive_words_url` 与 `refusal_keywords_url`
 - [ ] 运行测试验证
 
 ---
@@ -814,9 +733,6 @@ class LLMClient:
 | `on_all_refused` | `Literal["raise", "return_best"]` | `"return_best"` | 链耗尽时救援推断层最佳候选或抛错 |
 | `sensitive_detector` | `SensitiveDetector` | `None` | 前置敏感词检测器（手动词库） |
 | `sensitive_words_url` | `str \| list[str]` | `None` | 从 URL 加载敏感词（纯文本格式） |
-| `collector_url` | `str` | `""` | Collector 服务地址 |
-| `collector_project` | `str` | `""` | 项目标识 |
-| `collector_api_key` | `str` | `""` | Collector API Key |
 | `max_concurrency` | `int` | `None` | 最大并发数 |
 | `on_success` | `(str, int) → None` | `None` | 成功回调 (model, latency_ms) |
 | `on_error` | `(str, Exception) → None` | `None` | 错误回调 (model, error) |
@@ -906,19 +822,11 @@ v0.6.0 只提供模型级事实。transport 内每次 HTTP retry、脱敏错误�
 
 ### Q: 可以只用 chat() 不用其他功能吗？
 
-可以。content_fallbacks、Collector、Hook 全是可选的，不配就不启用。最小配置只需 `base_url` + `api_key`。
+可以。content_fallbacks、敏感词预检、Hook 全是可选的，不配就不启用。最小配置只需 `base_url` + `api_key`。
 
 ### Q: chat_json() 支持 content fallback 吗？
 
 支持（v0.4.0+，v0.5.0 起 `chat_json()` 也支持 `sensitive_words_url` 前置检测）。`chat()` 和 `chat_json()` 共享同一套 content fallback 逻辑。fallback 切换模型时会自动为新模型选择正确的 json_mode。
-
-### Q: Collector 挂了会影响 chat 吗？
-
-不会改变 chat 的结果。上报失败（含非 2xx）时记录 WARNING，主路径继续。
-
-### Q: 多个项目怎么区分拒绝来源？
-
-通过 `collector_project` 参数。每个项目传自己的名字（如 `"video-api"`），Collector 统计中可按项目筛选。
 
 ### Q: 需要改业务逻辑吗？
 
@@ -943,9 +851,6 @@ async with LLMClient(
         "deepseek-v4-flash": ["gemini-3.1-flash-lite-preview"],
     },
     sensitive_words_url=os.environ.get("LLM_SENSITIVE_WORDS_URL", ""),
-    collector_url=os.environ.get("LLM_COLLECTOR_URL", ""),
-    collector_project=os.environ.get("LLM_COLLECTOR_PROJECT", ""),
-    collector_api_key=os.environ.get("LLM_COLLECTOR_API_KEY", ""),
     refusal_keywords_url=os.environ.get("LLM_REFUSAL_KEYWORDS_URL", ""),
 ) as client:
     result = await client.chat("deepseek-v4-pro", messages)

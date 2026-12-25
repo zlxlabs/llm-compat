@@ -25,7 +25,7 @@ llm-compat 统一处理这些差异，业务代码只需改配置不改代码。
 | **智能重试** | 指数退避 + jitter，错误分类（可重试/致命/超时） |
 | **并发控制** | `max_concurrency` 参数，防止打爆 API |
 | **生命周期 Hook** | `on_success` / `on_error` / `pre_request`，可接入熔断器 |
-| **敏感词积累** | Collector sidecar 服务，跨项目收集拒绝事件，闭环回 pre-scan |
+| **敏感词预检** | `sensitive_words_url` / `sensitive_detector` 发送前检测，命中后可跳过主模型 |
 
 ## 安装
 
@@ -129,11 +129,10 @@ src/llm_compat/
 ├── errors.py         — 错误层级
 ├── _trace.py         — 不可变 CallTrace / RouteDecision / ModelAttempt
 ├── _types.py         — ChatResult, TokenUsage, LLMStats
-├── _collector.py     — Collector 服务客户端
+├── _keyword_cache.py — 纯文本 URL 词表加载与刷新
 └── _compat.py        — 配置校验
 
-collector/            — Sidecar 服务（FastAPI + SQLite）
-tests/                1272 tests
+tests/                — 单元与回归测试
 ```
 
 ## 依赖
