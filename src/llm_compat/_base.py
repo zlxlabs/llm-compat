@@ -604,9 +604,15 @@ class BaseClient:
         extra = self._filter_direct_extra(extra)
         trace = _CallTraceBuilder(request_id=request_id, requested_model=model)
         chain = resolve_fallback_chain(model, self._content_fallbacks)
+        effective_chain = list(dict.fromkeys(
+            candidate for candidate in filter_by_modality(
+                chain, needs_vision=self._has_vision_content(messages),
+                strict=self._strict_unknown_models,
+            ) if candidate != model
+        ))
         deadline_start = time.monotonic()
 
-        models_to_try = [model]
+        models_to_try = [model, *effective_chain]
         prescan_skipped = False
 
         sensitive = self._get_sensitive_detector()
@@ -631,14 +637,8 @@ class BaseClient:
         else:
             texts = [_message_text(msg) for msg in messages]
             if sensitive.contains_any(texts):
-                self.stats.record_prescan_skip()
-                needs_vision = self._has_vision_content(messages)
-                effective_chain = filter_by_modality(
-                    chain,
-                    needs_vision=needs_vision,
-                    strict=self._strict_unknown_models,
-                )
                 if effective_chain:
+                    self.stats.record_prescan_skip()
                     models_to_try = effective_chain
                     prescan_skipped = True
                     trace.add_route_decision(
@@ -699,7 +699,7 @@ class BaseClient:
                 rescue_failure = f"best candidate rescue failed: {error}"
                 return None
 
-            result.fallback_from = model
+            result.fallback_from = model if result.model != model else None
             result.fallback_chain = attempted
             result.refusal_suspected = True
             result.refusal_evidence = best["evidence"]
@@ -715,10 +715,16 @@ class BaseClient:
                 for candidate in attempted
             )
 
-        for current_model in models_to_try:
+        budget_unattempted: list[str] = []
+        for index, current_model in enumerate(models_to_try):
             elapsed = time.monotonic() - deadline_start
             remaining = self._total_timeout - elapsed
             if remaining <= 0 and attempted:
+                budget_unattempted = models_to_try[index:]
+                for candidate in budget_unattempted:
+                    trace.add_route_decision(
+                        model=candidate, action="skipped", reason="budget_exhausted",
+                    )
                 break
 
             current_provider = detect_provider(current_model).family
@@ -770,7 +776,7 @@ class BaseClient:
                         (time.monotonic() - attempt_started) * 1000
                     )
 
-                    has_fallback = bool(chain) or len(models_to_try) > 1
+                    has_fallback = bool(effective_chain)
 
                     if response.error:
                         error_kind, http_status = describe_error(response.error)
@@ -946,40 +952,26 @@ class BaseClient:
                 attempted.append(current_model)
                 self.stats.record_fallback(refused_model=current_model)
 
-                if not chain or (current_model == models_to_try[-1]):
-                    needs_vision = self._has_vision_content(messages)
-                    effective_chain = filter_by_modality(
-                        chain or [],
-                        needs_vision=needs_vision,
-                        strict=self._strict_unknown_models,
+                if current_model == models_to_try[-1]:
+                    rescued = rescue_best_candidate()
+                    if rescued is not None:
+                        return rescued
+                    terminal_error = ContentPolicyError(
+                        f"All models refused: {attempted} ({refusal_summary()})"
+                        + (f"; {rescue_failure}" if rescue_failure else ""),
+                        attempted_models=attempted,
+                        raw_content=last_content,
+                        original_model=model,
+                        http_status=describe_error(error)[1],
+                        evidence=error.evidence or last_evidence,
+                        attempt_layers=dict(attempt_layers),
+                        trace=trace.freeze(
+                            final_outcome="content_policy",
+                            final_model=current_model,
+                        ),
                     )
-                    remaining_models = [
-                        candidate
-                        for candidate in effective_chain
-                        if candidate not in attempted and candidate not in models_to_try
-                    ]
-                    models_to_try.extend(remaining_models)
-
-                    if current_model == models_to_try[-1]:
-                        rescued = rescue_best_candidate()
-                        if rescued is not None:
-                            return rescued
-                        terminal_error = ContentPolicyError(
-                            f"All models refused: {attempted} ({refusal_summary()})"
-                            + (f"; {rescue_failure}" if rescue_failure else ""),
-                            attempted_models=attempted,
-                            raw_content=last_content,
-                            original_model=model,
-                            http_status=describe_error(error)[1],
-                            evidence=error.evidence or last_evidence,
-                            attempt_layers=dict(attempt_layers),
-                            trace=trace.freeze(
-                                final_outcome="content_policy",
-                                final_model=current_model,
-                            ),
-                        )
-                        self._record_terminal_error(current_model, terminal_error)
-                        raise terminal_error from error
+                    self._record_terminal_error(current_model, terminal_error)
+                    raise terminal_error from error
                 continue
 
             except Exception as error:
@@ -998,7 +990,8 @@ class BaseClient:
         if rescued is not None:
             return rescued
         terminal_error = ContentPolicyError(
-            f"All models refused: {attempted} ({refusal_summary()})"
+            f"Budget exhausted; refused models: {attempted} ({refusal_summary()}); "
+            f"unattempted models: {budget_unattempted}"
             + (f"; {rescue_failure}" if rescue_failure else ""),
             attempted_models=attempted,
             raw_content=last_content,
