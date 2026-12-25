@@ -364,7 +364,7 @@ class BaseClient:
 
     def _extract_result(
         self,
-        data: dict[str, Any],
+        data: Any,
         *,
         model: str,
         provider: str,
@@ -373,28 +373,35 @@ class BaseClient:
         fallback_from: str | None = None,
         fallback_chain: list[str] | None = None,
     ) -> ChatResult:
-        choice = data["choices"][0]
-        content = choice["message"].get("content") or ""
+        if not isinstance(data, dict):
+            raise LLMCallError("Response must be a dict", error_kind="malformed_response")
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise LLMCallError(
+                "Response choices must be a non-empty list", error_kind="malformed_response"
+            )
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            raise LLMCallError("First choice must be a dict", error_kind="malformed_response")
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            raise LLMCallError("Choice message must be a dict", error_kind="malformed_response")
+        content = message.get("content") or ""
         finish_reason = choice.get("finish_reason")
-        usage_data = data.get("usage", {})
-        details = usage_data.get("completion_tokens_details")
-        reasoning_tokens = 0
-        if isinstance(details, dict):
-            raw_reasoning = details.get("reasoning_tokens", 0)
-            if isinstance(raw_reasoning, int) and not isinstance(raw_reasoning, bool):
-                reasoning_tokens = raw_reasoning
-        usage = TokenUsage(
-            prompt_tokens=usage_data.get("prompt_tokens", 0),
-            completion_tokens=usage_data.get("completion_tokens", 0),
-            total_tokens=usage_data.get("total_tokens", 0),
-            reasoning_tokens=reasoning_tokens,
-        )
+        usage_data = data.get("usage")
+        usage = None
+        if isinstance(usage_data, dict):
+            details = usage_data.get("completion_tokens_details")
+            values = [usage_data.get(key) for key in (
+                "prompt_tokens", "completion_tokens", "total_tokens"
+            )]
+            values.append(details.get("reasoning_tokens") if isinstance(details, dict) else None)
+            valid = [value if isinstance(value, int) and not isinstance(value, bool) else None
+                     for value in values]
+            if any(value is not None for value in valid):
+                usage = TokenUsage(*(value if value is not None else 0 for value in valid))
 
-        logger.info(
-            "[%s] LLM response | latency=%dms | tokens=%d/%d/%d",
-            request_id, latency_ms,
-            usage.prompt_tokens, usage.completion_tokens, usage.total_tokens,
-        )
+        logger.info("[%s] LLM response | latency=%dms | usage=%s", request_id, latency_ms, usage)
 
         return ChatResult(
             content=content,
@@ -484,7 +491,6 @@ class BaseClient:
         if resp.error:
             raise resp.error
 
-        assert resp.data is not None
         # Logical-call success is recorded by the orchestrator after this returns.
         return self._extract_result(
             resp.data, model=model, provider=provider,
@@ -542,7 +548,6 @@ class BaseClient:
                     continue
                 raise resp.error
 
-            assert resp.data is not None
             # Not a logical-call terminal: JSON parse/schema checks still follow.
             result = self._extract_result(
                 resp.data, model=model, provider=provider,
@@ -816,7 +821,7 @@ class BaseClient:
                         ) from response.error
 
                     response_is_refusal = False
-                    if response.data and not response.error:
+                    if isinstance(response.data, dict) and response.data and not response.error:
                         evidence = detect_refusal(
                             response.data,
                             self._refusal_detector,
