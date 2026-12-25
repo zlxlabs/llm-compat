@@ -12,6 +12,56 @@ from llm_compat.retry import async_retry_call, sync_retry_call
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("header", ["-1", "nan", "inf", "-inf", "0"])
+@pytest.mark.parametrize("budget", [0.5, 2.0])
+async def test_invalid_retry_after_backoff(
+    monkeypatch: pytest.MonkeyPatch, mode: str, status: int, header: str, budget: float,
+) -> None:
+    sleeps: list[float] = []
+    calls = 0
+    monkeypatch.setattr(retry.random, "random", lambda: 0.5)
+    monkeypatch.setattr(retry.time, "sleep", sleeps.append)
+
+    async def async_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(retry.asyncio, "sleep", async_sleep)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(status, headers={"Retry-After": header})
+        return httpx.Response(200, text="ok")
+
+    transport = httpx.MockTransport(handle)
+
+    async def run() -> str:
+        if mode == "sync":
+            with httpx.Client(transport=transport) as client:
+                return sync_retry_call(
+                    lambda: client.post("http://test").raise_for_status().text,
+                    base_delay=1, total_timeout=budget,
+                )
+        async with httpx.AsyncClient(transport=transport) as client:
+            async def post() -> str:
+                return (await client.post("http://test")).raise_for_status().text
+
+            return await async_retry_call(post, base_delay=1, total_timeout=budget)
+
+    if budget < 1 and header != "0":
+        with pytest.raises(RetryableError, match="Total timeout"):
+            await run()
+        assert calls == 1
+        assert sleeps == []
+    else:
+        assert await run() == "ok"
+        assert calls == 2
+        assert sleeps == [0 if header == "0" else 1]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "retry_after,request_time,sleep_lag,expected_sleeps,expected_requests,always_fail",
     [

@@ -168,7 +168,7 @@ result = await client.chat_json(
 
 ### SyncLLMClient — 同步客户端
 
-API 与 `LLMClient` 完全一致，用于非 async 场景：
+同步客户端的主要调用 API 与 `LLMClient` 一致，用于非 async 场景；`max_concurrency` 仅支持异步 `LLMClient`，同步客户端传入非 `None` 值会报错：
 
 ```python
 from llm_compat import SyncLLMClient
