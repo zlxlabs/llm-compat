@@ -10,11 +10,75 @@ from pytest_httpx import HTTPXMock
 from llm_compat import ChatStream, IncompleteStreamError, LLMClient
 
 
+async def _collect_stream(client: LLMClient, **extra: object) -> tuple[list[str], ChatStream]:
+    stream = client.chat_stream(
+        "gpt-4o",
+        [{"role": "user", "content": "hi"}],
+        **extra,
+    )
+    chunks = [chunk async for chunk in stream]
+    return chunks, stream
+
+
 def _stream_response(sse: bytes, httpx_mock: HTTPXMock) -> None:
     httpx_mock.add_response(
         stream=httpx.ByteStream(sse),
         headers={"content-type": "text/event-stream"},
     )
+
+
+@pytest.mark.asyncio
+async def test_stream_skips_non_object_sse_json_then_yields_later_chunk(
+    httpx_mock: HTTPXMock,
+) -> None:
+    _stream_response(
+        b"data: null\n\n"
+        b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+        b"data: [DONE]\n\n",
+        httpx_mock,
+    )
+    async with LLMClient(base_url="http://test/v1", api_key="sk-test") as client:
+        chunks, stream = await _collect_stream(client)
+
+    assert chunks == ["ok"]
+    assert stream.finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+async def test_stream_accepts_sse_data_line_without_space(httpx_mock: HTTPXMock) -> None:
+    _stream_response(
+        b'data:{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+        b"data:[DONE]\n\n",
+        httpx_mock,
+    )
+    async with LLMClient(base_url="http://test/v1", api_key="sk-test") as client:
+        chunks, stream = await _collect_stream(client)
+
+    assert chunks == ["ok"]
+    assert stream.finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"n": 2},
+        {"n": 2.0},
+        {"extra_body": {"n": 2}},
+        {"extra_body": {"n": 2.0}},
+    ],
+)
+async def test_chat_stream_rejects_n_greater_than_one_before_request(
+    httpx_mock: HTTPXMock,
+    extra: dict[str, object],
+) -> None:
+    async with LLMClient(base_url="http://test/v1", api_key="sk-test") as client:
+        with pytest.raises(ValueError, match="stream_n_unsupported"):
+            client.chat_stream("gpt-4o", [{"role": "user", "content": "hi"}], **extra)
+        # bool 是 int 子类，但不得按 n>1 拒绝。
+        client.chat_stream("gpt-4o", [{"role": "user", "content": "hi"}], n=True)
+
+    assert httpx_mock.get_requests() == []
 
 
 @pytest.mark.asyncio
