@@ -4,9 +4,27 @@
 
 0.6.1–0.7.3 是本分支上的中间版本号，从未打 tag 发布，因此合并到 0.8.0 说明中。
 早于 0.7.0 的变更未记录于此，请查阅 git log。当前已发布的 tag 为 `v0.2.0`、`v0.6.0`、
-`v0.8.0`、`v0.9.0`、`v0.9.1`、`v0.10.0`、`v0.11.0`，以及本次的 `v0.12.0`。
+`v0.8.0`、`v0.9.0`、`v0.9.1`、`v0.10.0`、`v0.11.0`、`v0.12.0`，以及本次的 `v0.13.0`。
 
 ## [Unreleased]
+
+## [0.13.0] - 2026-12-25
+
+### Changed
+
+- **Breaking**：彻底退役并移除闲置的敏感词收集服务（`collector/`）、镜像发布工作流与客户端拒绝上报链，移除 `collector_url`、`collector_project`、`collector_api_key` 构造参数；纯文本词表拉取（`sensitive_words_url`、`refusal_keywords_url`）、敏感词预检与拒答检测/证据完整保留。(#100)
+- **Breaking**：`SyncLLMClient` 构造时显式拒绝非 `None` 的 `max_concurrency`（抛出 `ValueError`），不再静默忽略；文档明确并发上限仅支持异步 `LLMClient` 且仅限制非流式请求。(#97, #102)
+- **Breaking**：`ChatResult.usage` 回归 `TokenUsage | None = None` 契约——上游响应省略 `usage`、`usage: null` 或无有效整数 token 计数时返回 `None`，不再静默折叠为全 0（显式全 0 仍返回 `TokenUsage(0, 0, 0, 0)`）。(#96)
+- `pydantic_to_json_schema()` 严格模式将固定属性对象的全部 `properties` 递归并入 `required`（兼容带默认值字段），剔除 `default`/`title` 元数据并保留可空声明；遇到无法在 strict 模式表达的动态映射（`dict[str, T]`）发送前直接抛出 `ValueError`；`parse_json()` 拒绝非标准 `NaN`/`Infinity`。(#98)
+- `scripts/probe_caps.py` 移除从单模型样本外推生成可复制共享族配置片段的逻辑，保留逐模型矩阵、真实 `matched` 状态与同族冲突提示。(#102)
+
+### Fixed
+
+- 无降级链时，畸形 HTTP 200 响应（缺/空 `choices` 或缺 `message`）统一抛出带终态 `trace` 的 `LLMCallError(error_kind="malformed_response")`，不再泄出裸 `KeyError`/`IndexError`；部分 `usage` 字段为 `null` 不再导致统计双计或 `TypeError`。(#96)
+- 内容降级编排器入口一次性按图片/文本模态规划有效候选链：全不支持图片的候选链不再触发推断拒答误杀正常正文或误记 `prescan_skips`；救回请求模型自身时 `fallback_from` 为 `None`；预算耗尽中断链时在 `trace` 与错误消息中区分未尝试模型与已拒绝模型。(#99)
+- 同步与异步重试共享的 `Retry-After` 解析过滤负值与 `NaN`/`Inf`，安全回退至指数退避。(#97)
+- `chat_stream()` 收到首个 `finish_reason` 后对流尾保活读取设宽限上限，并在发包前拒绝 `n > 1`、兼容无空格 `data:` SSE 帧；空正文文本调用不再记为成功，403 访问拦截不再误走内容降级；等待后复查缓存、重试预算与 HTTP 客户端状态。(#70, #73, #75, #102)
+- `SensitiveDetector` 构造时拷贝词表并过滤空词，统一有无 `pyahocorasick` 时 `detect()` 的保序去重语义（含大小写交错变体）。(#102)
 
 ## [0.12.0] - 2026-11-30
 
