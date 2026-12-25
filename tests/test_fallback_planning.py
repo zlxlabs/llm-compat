@@ -34,7 +34,7 @@ async def test_return_best_primary_has_no_fallback_origin() -> None:
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(json.loads(request.content)["model"])
         return httpx.Response(200, json=response(
-            "我无法回答该问题，但是这里是更多补充内容。" if len(requests) == 1 else "我无法回答该问题"
+            "我无法回答该问题" if len(requests) == 1 else "我无法回答"
         ))
 
     async with LLMClient(
