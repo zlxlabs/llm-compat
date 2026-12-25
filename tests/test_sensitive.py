@@ -51,6 +51,16 @@ class TestSensitiveDetector:
         detector = SensitiveDetector(words=["a", "a", "b"])
         assert detector.detect("a b") == ["a", "b"]
 
+    def test_detect_with_automaton_preserves_word_list_order(self):
+        class _ReverseAutomaton:
+            def iter(self, _text: str):
+                yield (1, "b")
+                yield (0, "a")
+
+        detector = SensitiveDetector(words=["a", "a", "b"])
+        detector._automaton = _ReverseAutomaton()
+        assert detector.detect("zzz") == ["a", "b"]
+
     def test_words_property(self):
         detector = SensitiveDetector(words=["词1", "词2"])
         assert detector.words == ["词1", "词2"]

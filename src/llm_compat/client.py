@@ -22,6 +22,14 @@ T = TypeVar("T", bound=BaseModel)
 _STREAM_TAIL_GRACE_SECONDS = 1.0
 
 
+def _stream_n_unsupported(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and value > 1
+    )
+
+
 class _StreamState:
     """SSE 循环向公开流对象回写终态的小状态盒。
 
@@ -350,15 +358,7 @@ class LLMClient(BaseClient):
         extra_body = extra.get("extra_body")
         n_value = extra.get("n")
         body_n = extra_body.get("n") if isinstance(extra_body, dict) else None
-        if (
-            isinstance(n_value, int)
-            and not isinstance(n_value, bool)
-            and n_value > 1
-        ) or (
-            isinstance(body_n, int)
-            and not isinstance(body_n, bool)
-            and body_n > 1
-        ):
+        if _stream_n_unsupported(n_value) or _stream_n_unsupported(body_n):
             raise ValueError("stream_n_unsupported: chat_stream 不支持 n > 1")
         extra = self._filter_direct_extra(extra)
         payload = self._build_payload(model, messages, reasoning_effort, stream=True, **extra)

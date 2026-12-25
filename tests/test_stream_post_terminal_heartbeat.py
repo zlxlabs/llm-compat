@@ -274,3 +274,19 @@ async def test_chat_stream_rejects_n_greater_than_one_before_request() -> None:
                 [{"role": "user", "content": "hi"}],
                 extra_body={"n": 2},
             )
+
+
+async def test_chat_stream_rejects_float_n_greater_than_one_before_request() -> None:
+    async with LLMClient(base_url="http://test/v1", api_key="sk-test") as client:
+        with pytest.raises(ValueError, match="stream_n_unsupported"):
+            client.chat_stream(
+                "gpt-4o",
+                [{"role": "user", "content": "hi"}],
+                n=2.0,
+            )
+        with pytest.raises(ValueError, match="stream_n_unsupported"):
+            client.chat_stream(
+                "gpt-4o",
+                [{"role": "user", "content": "hi"}],
+                extra_body={"n": 2.0},
+            )

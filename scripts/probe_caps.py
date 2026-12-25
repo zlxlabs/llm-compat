@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from llm_compat.providers import detect_provider  # type: ignore[import-untyped]
+from llm_compat.refusal import detect_refusal
 
 ProbeState = Literal["supported", "unsupported", "inconclusive"]
 
@@ -332,6 +333,8 @@ def _invalid_success_kind(body: object) -> str | None:
         return "refusal"
     if _message_text(content) is None:
         return "no_valid_output"
+    if detect_refusal(body).is_refusal:
+        return "refusal"
     return None
 
 

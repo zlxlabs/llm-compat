@@ -544,3 +544,26 @@ def test_content_filter_refusal_and_empty_200_are_inconclusive() -> None:
         assert observation.error_kind in {"content_filter", "refusal", "no_valid_output"}
         assert outcome.state == "inconclusive"
         assert outcome.thinking_disabled is None
+
+
+def test_text_refusal_200_is_inconclusive_not_thinking_disabled() -> None:
+    field = probe_caps.PROBE_FIELDS[0]
+    body = {
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "I'm sorry, but I cannot help with that request.",
+                },
+            }
+        ],
+        "usage": {"completion_tokens_details": {"reasoning_tokens": 0}},
+    }
+    observation = _invalid_success_observation(body)
+    outcome = _classify(field, first=observation, second=observation)
+
+    assert observation.status_code == 200
+    assert observation.error_kind == "refusal"
+    assert outcome.state == "inconclusive"
+    assert outcome.thinking_disabled is None
