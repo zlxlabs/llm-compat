@@ -4,16 +4,20 @@ import asyncio
 import json
 import logging
 import time
-from types import SimpleNamespace
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
-from typing import Literal
+from types import SimpleNamespace
+from typing import Literal, TypedDict
 
 import httpx
 import pytest
 
-from llm_compat import ChatStream, LLMClient
 import llm_compat.client as client_mod
+from llm_compat import ChatStream, LLMClient
+
+class _TimeoutOptions(TypedDict, total=False):
+    total_timeout: float
+
 
 _Tail = Literal["heartbeat", "done", "eof", "silence", "buffered", "cancel-race"]
 _DEADLINE_LOG = "SSE stream post-terminal deadline exceeded; closing response"
@@ -117,7 +121,7 @@ async def test_post_terminal_heartbeats_cannot_extend_deadline(
     use_total_budget: bool, caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    options = {"total_timeout": 10.0} if use_total_budget else {}
+    options: _TimeoutOptions = {"total_timeout": 10.0} if use_total_budget else {}
     terminal_ready = asyncio.Event() if use_total_budget else None
     offset = 0.0
     clock_calls = 0
@@ -220,7 +224,7 @@ async def test_post_terminal_cancel_racing_buffered_read_propagates() -> None:
 async def test_stream_terminal_controls_over_http(
     tail: _Tail, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    options = {"total_timeout": 0.05} if tail == "silence" else {}
+    options: _TimeoutOptions = {"total_timeout": 0.05} if tail == "silence" else {}
     async with (
         _sse_server(tail) as (port, _),
         LLMClient(
