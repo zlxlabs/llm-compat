@@ -122,7 +122,7 @@ async def test_post_terminal_heartbeats_cannot_extend_deadline(
     use_total_budget: bool, caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    options: _TimeoutOptions = {"total_timeout": 9.8} if use_total_budget else {}
+    options: _TimeoutOptions = {"total_timeout": 0.75} if use_total_budget else {}
     terminal_ready = asyncio.Event() if use_total_budget else None
     offset = 0.0
     clock_calls = 0
@@ -151,12 +151,12 @@ async def test_post_terminal_heartbeats_cannot_extend_deadline(
             nonlocal offset
             if terminal_ready is not None:
                 first = await anext(stream)
-                offset = 9.5
+                offset = 0.50
                 terminal_ready.set()
                 return [first, *[chunk async for chunk in stream]]
             return [chunk async for chunk in stream]
 
-        assert await asyncio.wait_for(collect(), timeout=0.65 if use_total_budget else 2.5) == [
+        assert await asyncio.wait_for(collect(), timeout=0.55 if use_total_budget else 2.5) == [
             "complete",
         ]
         assert stream.finish_reason == "stop"
