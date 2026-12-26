@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
+from types import SimpleNamespace
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from typing import Literal
@@ -11,6 +13,7 @@ import httpx
 import pytest
 
 from llm_compat import ChatStream, LLMClient
+import llm_compat.client as client_mod
 
 _Tail = Literal["heartbeat", "done", "eof", "silence", "buffered", "cancel-race"]
 _DEADLINE_LOG = "SSE stream post-terminal deadline exceeded; closing response"
@@ -18,7 +21,7 @@ _DEADLINE_LOG = "SSE stream post-terminal deadline exceeded; closing response"
 
 @asynccontextmanager
 async def _sse_server(
-    tail: _Tail, *, terminal_delay: float = 0.0,
+    tail: _Tail, *, terminal_ready: asyncio.Event | None = None,
 ) -> AsyncIterator[tuple[int, asyncio.Event]]:
     disconnected = asyncio.Event()
 
@@ -55,8 +58,8 @@ async def _sse_server(
             else:
                 await send(b'data: {"choices":[{"delta":{"content":"complete"}}]}\n\n')
                 if tail != "silence":
-                    if terminal_delay:
-                        await asyncio.sleep(terminal_delay)
+                    if terminal_ready is not None:
+                        await terminal_ready.wait()
                     await send(b'data: {"choices":[{"finish_reason":"stop"}]}\n\n')
             if tail == "eof":
                 writer.write(b"0\r\n\r\n")
@@ -112,13 +115,24 @@ async def _sse_server(
 )
 async def test_post_terminal_heartbeats_cannot_extend_deadline(
     use_total_budget: bool, caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    options = {"total_timeout": 0.8} if use_total_budget else {}
-    # Spend 450 ms before the terminal event: restarting the 800 ms budget at
-    # finish_reason would trip the 1.1 s watchdog, even with the 1 s grace cap.
+    options = {"total_timeout": 10.0} if use_total_budget else {}
+    terminal_ready = asyncio.Event() if use_total_budget else None
+    offset = 0.0
+    clock_calls = 0
+    real_monotonic = time.monotonic
+
+    def monotonic() -> float:
+        nonlocal clock_calls
+        clock_calls += 1
+        return real_monotonic() + offset
+
+    if use_total_budget:
+        monkeypatch.setattr(client_mod, "time", SimpleNamespace(monotonic=monotonic))
     async with (
         _sse_server(
-            "heartbeat", terminal_delay=0.45 if use_total_budget else 0.0,
+            "heartbeat", terminal_ready=terminal_ready,
         ) as (port, disconnected),
         LLMClient(
             base_url=f"http://127.0.0.1:{port}/v1",
@@ -129,12 +143,20 @@ async def test_post_terminal_heartbeats_cannot_extend_deadline(
     ):
         stream = client.chat_stream("gpt-4o", [{"role": "user", "content": "hi"}])
         async def collect() -> list[str]:
+            nonlocal offset
+            if terminal_ready is not None:
+                first = await anext(stream)
+                offset = 9.7
+                terminal_ready.set()
+                return [first, *[chunk async for chunk in stream]]
             return [chunk async for chunk in stream]
 
-        assert await asyncio.wait_for(collect(), timeout=1.1 if use_total_budget else 2.5) == [
+        assert await asyncio.wait_for(collect(), timeout=0.65 if use_total_budget else 2.5) == [
             "complete",
         ]
         assert stream.finish_reason == "stop"
+        if use_total_budget:
+            assert clock_calls >= 2
         # Observe TCP closure while the HTTP client and ChatStream are still held.
         await asyncio.wait_for(disconnected.wait(), timeout=1.0)
 
@@ -142,8 +164,9 @@ async def test_post_terminal_heartbeats_cannot_extend_deadline(
 
 
 async def test_slow_consumer_keeps_buffered_post_terminal_content(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(client_mod, "_STREAM_TAIL_GRACE_SECONDS", 0.1)
     async with (
         _sse_server("buffered") as (port, disconnected),
         LLMClient(
@@ -156,7 +179,7 @@ async def test_slow_consumer_keeps_buffered_post_terminal_content(
         chunks = [await anext(stream)]
         assert chunks == ["first"]
         assert stream.finish_reason == "length"
-        await asyncio.sleep(1.2)
+        await asyncio.sleep(0.2)
         chunks.extend([chunk async for chunk in stream])
         assert chunks == ["first", "second"]
         assert stream.finish_reason == "content_filter"
