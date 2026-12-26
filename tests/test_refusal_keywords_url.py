@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+from functools import partial
+from types import SimpleNamespace
+
+import httpx
 import pytest
 
 from llm_compat import LLMClient
+from llm_compat import _keyword_cache as keyword_cache
 from llm_compat._keyword_cache import _keyword_cache, _polling_urls
 from llm_compat.refusal import RefusalPolicy, detect_refusal
 
@@ -137,16 +142,32 @@ class TestDynamicUpdate:
         assert "新词" in kw
         assert "旧词" in kw
 
-    def test_partial_url_failure_keeps_others(self):
+    def test_partial_url_failure_keeps_others(self, monkeypatch: pytest.MonkeyPatch):
         _keyword_cache["http://a:8000/words"] = ["词A"]
-        # URL B not cached (simulates failure)
+        # URL B not cached; intercept cold fetch so no host DNS query happens
+        failing_url = "http://b:8000/words"
+        requested_urls: list[str] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            requested_urls.append(str(request.url))
+            raise httpx.ConnectError("connection failed", request=request)
+
+        monkeypatch.setattr(
+            keyword_cache,
+            "httpx",
+            SimpleNamespace(
+                Client=partial(httpx.Client, transport=httpx.MockTransport(handle)),
+                HTTPStatusError=httpx.HTTPStatusError,
+            ),
+        )
         client = LLMClient(
             base_url="http://api.example.com",
             api_key="sk-test",
             refusal_keywords_url=[
                 "http://a:8000/words",
-                "http://b:8000/words",
+                failing_url,
             ],
         )
         kw = client._get_refusal_keywords()
+        assert requested_urls == [failing_url]
         assert "词A" in kw

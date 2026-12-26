@@ -29,6 +29,7 @@ dev = [
     "ruff>=0.8",
     "mypy>=1.13",
     "python-dotenv>=1.2.2",
+    "pyahocorasick>=2.0",
 ]
 
 [tool.pytest.ini_options]

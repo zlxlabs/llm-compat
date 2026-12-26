@@ -7,11 +7,23 @@ from llm_compat.sensitive import SensitiveDetector
 
 
 class TestSensitiveDetector:
-    def test_basic_detection(self):
+    @pytest.mark.parametrize("use_automaton", [False, True])
+    def test_basic_detection(
+        self, monkeypatch: pytest.MonkeyPatch, use_automaton: bool
+    ) -> None:
+        if use_automaton:
+            pytest.importorskip("ahocorasick")
+        monkeypatch.setattr(sensitive, "_HAS_AHOCORASICK", use_automaton)
         detector = SensitiveDetector(words=["敏感词", "违禁"])
         assert detector.contains("这段文字包含敏感词") is True
 
-    def test_no_match(self):
+    @pytest.mark.parametrize("use_automaton", [False, True])
+    def test_no_match(
+        self, monkeypatch: pytest.MonkeyPatch, use_automaton: bool
+    ) -> None:
+        if use_automaton:
+            pytest.importorskip("ahocorasick")
+        monkeypatch.setattr(sensitive, "_HAS_AHOCORASICK", use_automaton)
         detector = SensitiveDetector(words=["敏感词"])
         assert detector.contains("这段文字完全正常") is False
 
@@ -23,7 +35,13 @@ class TestSensitiveDetector:
         detector = SensitiveDetector(words=[])
         assert detector.contains("任何文字") is False
 
-    def test_case_insensitive_english(self):
+    @pytest.mark.parametrize("use_automaton", [False, True])
+    def test_case_insensitive_english(
+        self, monkeypatch: pytest.MonkeyPatch, use_automaton: bool
+    ) -> None:
+        if use_automaton:
+            pytest.importorskip("ahocorasick")
+        monkeypatch.setattr(sensitive, "_HAS_AHOCORASICK", use_automaton)
         detector = SensitiveDetector(words=["sensitive"])
         assert detector.contains("This is SENSITIVE content") is True
 
