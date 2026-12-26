@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+from functools import partial
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from pytest_httpx import HTTPXMock
 
+from llm_compat import _keyword_cache as keyword_cache
 from llm_compat._keyword_cache import _cache_version, _keyword_cache, _polling_urls
 from llm_compat.client import LLMClient
 from llm_compat.sensitive import SensitiveDetector
@@ -190,16 +193,32 @@ class TestSensitiveWordsUrl:
         assert detector.contains("包含URL词的文字")
         assert detector.contains("包含手动词的文字")
 
-    def test_url_failure_falls_back_to_manual(self):
-        # URL cache is empty (simulates failure)
+    def test_url_failure_falls_back_to_manual(self, monkeypatch: pytest.MonkeyPatch):
+        # URL cache is empty; intercept cold fetch so no host DNS query happens
+        url = "http://unreachable:8000/words.txt"
+        requested_urls: list[str] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            requested_urls.append(str(request.url))
+            raise httpx.ConnectError("connection failed", request=request)
+
+        monkeypatch.setattr(
+            keyword_cache,
+            "httpx",
+            SimpleNamespace(
+                Client=partial(httpx.Client, transport=httpx.MockTransport(handle)),
+                HTTPStatusError=httpx.HTTPStatusError,
+            ),
+        )
         manual = SensitiveDetector(words=["手动词"])
         client = LLMClient(
             base_url="http://api.example.com",
             api_key="sk-test",
-            sensitive_words_url="http://unreachable:8000/words.txt",
+            sensitive_words_url=url,
             sensitive_detector=manual,
         )
         detector = client._get_sensitive_detector()
+        assert requested_urls == [url]
         assert detector is not None
         assert detector.contains("包含手动词的文字")
 
