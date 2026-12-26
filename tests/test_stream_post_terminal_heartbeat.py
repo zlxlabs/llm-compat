@@ -15,6 +15,7 @@ import pytest
 import llm_compat.client as client_mod
 from llm_compat import ChatStream, LLMClient
 
+
 class _TimeoutOptions(TypedDict, total=False):
     total_timeout: float
 
